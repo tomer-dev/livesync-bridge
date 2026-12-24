@@ -1,10 +1,12 @@
 // Moves files by hard link and unlink under a real Chokidar watcher and counts the
 // moves of which a half is not sent within five seconds. After a miss it listens for
 // 30 seconds more and says whether the half came late or was lost.
+// Then it replaces known files in bursts, by a temporary file and a rename, and counts the
+// files of which the new text is not sent within five seconds after the burst.
 //
 //   deno run -A test/integration/HeldMove.probe.ts [free|busy] [library] [rounds]
 //
-// "busy" keeps the event loop occupied for 1200 ms right after every move. "library" is the
+// "busy" keeps the event loop occupied for 1200 ms right after every move or burst. "library" is the
 // number of other files which are written during the first rounds and are watched from then
 // on. The probe uses nothing which the comparison of folders added, so it also runs without it.
 import { basename, dirname, join } from "@std/path";
@@ -16,28 +18,32 @@ const library = Number(Deno.args[1] ?? 2600);
 const rounds = Number(Deno.args[2] ?? 200);
 const filesPerRound = Math.ceil(library / rounds);
 const RECEIVED_ROUNDS_PER_DELAY = 20;
+const KNOWN_FILES = 40;
+const BURSTS = 60;
 const LIMIT_MS = 5000;
 const LATE_LIMIT_MS = 30_000;
 // Keeps a run with many misses inside the time of its job.
-let listeningLeftMs = 10 * 60_000;
+let listeningLeftMs = 3 * 60_000;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const baseDir = await Deno.makeTempDir({ prefix: "held-move-probe-" });
 const inbox = join(baseDir, "inbox");
 const done = join(inbox, "done");
+const known = join(baseDir, "known");
 
-const sent: { path: string; deleted: boolean }[] = [];
+const sent: { path: string; deleted: boolean; text: string }[] = [];
 const peer = new PeerStorage({
   type: "storage",
   name: `held-move-${crypto.randomUUID()}`,
   baseDir,
-  scanOfflineChanges: false,
+  // Without it the peer leaves a known file to Chokidar's own report.
+  scanOfflineChanges: true,
   useChokidar: true,
   pathNormalizationVersion: 1,
   ignore: ["**/*.tmp"],
 }, (_source, path, data) => {
-  sent.push({ path, deleted: data === false });
+  sent.push({ path, deleted: data === false, text: data === false ? "" : String(data.data) });
   return Promise.resolve();
 });
 const settings = new Map<string, string>();
@@ -105,15 +111,43 @@ function rawsOf(folder: string, name: string, movedAt: number) {
     }));
 }
 
+function occupyIfBusy() {
+  if (!busy) return;
+  const until = performance.now() + 1200;
+  while (performance.now() < until) { /* occupied */ }
+}
+
+// Replaces 6 to 9 of the known files within a second and returns the number of those of
+// which the new text is not sent in time.
+async function replaceAndWait(kind: string, burst: number) {
+  const since = sent.length;
+  const text = `burst ${burst}`;
+  const missing = new Set<string>();
+  for (let index = 0; index < 6 + burst % 4; index++) {
+    const name = `file-${(burst * 9 + index) % KNOWN_FILES}.md`;
+    const temporary = join(known, `.${crypto.randomUUID()}.tmp`);
+    await Deno.writeTextFile(temporary, text);
+    await Deno.rename(temporary, join(known, name));
+    missing.add(`known/${name}`);
+    await sleep(80);
+  }
+  occupyIfBusy();
+  const startedAt = performance.now();
+  while (true) {
+    for (const entry of sent.slice(since)) if (entry.text === text) missing.delete(entry.path);
+    if (missing.size === 0 || performance.now() - startedAt >= LIMIT_MS) break;
+    await sleep(20);
+  }
+  if (missing.size > 0) console.log(JSON.stringify({ type: "missed", kind, burst, files: [...missing] }));
+  return missing.size;
+}
+
 async function moveAndWait(kind: string, round: number, name: string, writes: number) {
   const since = sent.length;
   const movedAt = performance.now();
   await Deno.link(join(inbox, name), join(done, name));
   await Deno.remove(join(inbox, name));
-  if (busy) {
-    const until = performance.now() + 1200;
-    while (performance.now() < until) { /* occupied */ }
-  }
+  occupyIfBusy();
   const count = (path: string, deleted: boolean) =>
     sent.slice(since).filter((entry) => entry.path === path && entry.deleted === deleted).length;
   const removals = () => count(`inbox/${name}`, true);
@@ -175,6 +209,10 @@ try {
   for (let round = 0; round < rounds; round++) {
     await Deno.writeTextFile(join(inbox, `note-${round}.md`), `note ${round}`);
   }
+  await Deno.mkdir(known);
+  for (let file = 0; file < KNOWN_FILES; file++) {
+    await Deno.writeTextFile(join(known, `file-${file}.md`), `known ${file}`);
+  }
   const starting = peer.start();
   observe();
   await Promise.all([
@@ -206,6 +244,14 @@ try {
       record(kind, await moveAndWait(kind, round, name, 1));
     }
   }
+  let replacedFilesMissed = 0;
+  for (let burst = 0; burst < BURSTS; burst++) {
+    nextRound();
+    const kind = "known files replaced";
+    const files = await replaceAndWait(kind, burst);
+    replacedFilesMissed += files;
+    record(kind, files > 0);
+  }
   nextRound();
 
   // Doubles come late, and nothing may keep the watcher awake once all is quiet.
@@ -213,8 +259,8 @@ try {
   raws = [];
   await sleep(3000);
   const counts = new Map<string, number>();
-  for (const { path, deleted } of sent) {
-    const key = `${path} ${deleted}`;
+  for (const { path, deleted, text } of sent) {
+    const key = `${path} ${deleted} ${text}`;
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   const doubles = [...counts.values()].filter((times) => times > 1).length;
@@ -228,6 +274,7 @@ try {
     kernelWatchesAfterCreated: kernel.watches,
     kernelQueueLimit: kernel.queue,
     results,
+    replacedFilesMissed,
     doubles,
     longestListingMs: Math.round(longestOfAll),
     rawEventsWhileIdle: raws.length,
