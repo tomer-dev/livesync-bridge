@@ -727,6 +727,23 @@ Deno.test("a save which landed although it failed does not hold back a later tex
     });
 });
 
+Deno.test("a delivered text whose place in the feed is not acknowledged yet does not stop a retry", async () => {
+    await withSendFixture(async ({ storage, path, saved, database, receive, settle }) => {
+        await receive("by a person");
+        database.liveSyncLocalDB.localDatabase.changes = () => Promise.resolve({ results: [{ id: "note.md" }] });
+        const save = database.put;
+        database.put = () => Promise.reject(new Error("controlled outage"));
+        await Deno.writeTextFile(path, "then by a program");
+        await storage.dispatch(path);
+        await settle();
+        database.put = save;
+        await storage.dispatch(path);
+        await settle();
+        // pin: green today
+        assertEquals(JSON.stringify(saved), JSON.stringify(["then by a program"]), "The delivered text is known here already");
+    });
+});
+
 Deno.test("a first send does not ask for changes which are still to be delivered", async () => {
     await withSendFixture(async ({ storage, path, saved, arrive, settle }) => {
         arrive("by a person");
