@@ -1,5 +1,5 @@
 import chokidar from "chokidar";
-import { basename, join } from "@std/path";
+import { basename, dirname, join } from "@std/path";
 import { LOG_LEVEL_NOTICE } from "octagonal-wheels/common/logger";
 import { serialized } from "octagonal-wheels/concurrency/lock";
 import { PeerStorage } from "./PeerStorage.ts";
@@ -213,9 +213,10 @@ class ControlledChokidarWatcher {
     getWatched() {
         return this.watched;
     }
-    // Chokidar skips editor backup files by itself.
+    ignored: (path: string) => boolean = () => false;
+    // The configured patterns, and the editor backup files which Chokidar skips by itself.
     _isIgnored(path: string) {
-        return path.endsWith("~");
+        return path.endsWith("~") || this.ignored(path);
     }
     // As in Chokidar 3.6.0: a name which it knows is reported, but one whose `add` still waits
     // is forgotten without a word, and an empty entry stays behind under its own path.
@@ -1747,9 +1748,16 @@ async function withComparisonFixture(
     const baseDir = await Deno.makeTempDir({ prefix: "peer-storage-comparison-" });
     const inbox = join(baseDir, "inbox");
     const watchers: ControlledChokidarWatcher[] = [];
-    chokidar.watch = (() => {
+    chokidar.watch = ((_path: string, options: chokidar.WatchOptions) => {
         const watcher = new ControlledChokidarWatcher();
-        watcher.watched = { [baseDir]: ["inbox"], [inbox]: ["a.md", "done"], [join(inbox, "done")]: [] };
+        watcher.ignored = options.ignored as (path: string) => boolean;
+        // Chokidar has an entry for the folder above the one it watches, too.
+        watcher.watched = {
+            [dirname(baseDir)]: [basename(baseDir)],
+            [baseDir]: ["inbox"],
+            [inbox]: ["a.md", "done"],
+            [join(inbox, "done")]: [],
+        };
         // Closing is not under test here.
         watcher.finishClose();
         watchers.push(watcher);
@@ -1797,6 +1805,104 @@ Deno.test("PeerStorage comparison sends both halves of a move which Chokidar hel
         await sleep(ONE_COMPARISON_MS);
         // red on assert: sent() ; today gives ""
         assertEquals(sent(), "inbox/a.md deleted,inbox/done/b.md sent", "Both halves should be sent, each once");
+    });
+});
+
+// The comparison which finds the removal, the dispatch, and the comparison of all folders after it.
+const REMOVAL_AND_ALL_FOLDERS_MS = 3500;
+
+// Every folder which is listed from now on. The fixture puts Deno.readDir back.
+function recordListings() {
+    const listed: string[] = [];
+    const originalReadDir = Deno.readDir;
+    Deno.readDir = ((path: string | URL) => {
+        listed.push(String(path));
+        return originalReadDir(path);
+    }) as typeof Deno.readDir;
+    return listed;
+}
+
+for (const levels of [["done"], ["done", "2026", "12"]]) {
+    Deno.test(`PeerStorage comparison sends a move to ${levels.join("/")} of which only the removal had an event`, async () => {
+        await withComparisonFixture(async ({ baseDir, watcher, raw, sent }) => {
+            let folder = join(baseDir, "inbox");
+            for (const level of levels) {
+                const names = watcher.watched[folder];
+                if (!names.includes(level)) names.push(level);
+                folder = join(folder, level);
+                watcher.watched[folder] ??= [];
+            }
+            await Deno.mkdir(folder, { recursive: true });
+            const to = ["inbox", ...levels, "b.md"].join("/");
+            await moveByLink(baseDir, "inbox/a.md", to);
+            raw("inbox");
+            await sleep(REMOVAL_AND_ALL_FOLDERS_MS);
+            // red on assert: sent() ; today gives "inbox/a.md deleted"
+            assertEquals(sent(), `inbox/a.md deleted,${to} sent`, "The arrival should be found without an event of its own");
+        });
+    });
+}
+
+Deno.test("PeerStorage comparison looks at all folders once for several removals", async () => {
+    await withComparisonFixture(async ({ peer, baseDir, raw, sent }) => {
+        const names = ["x.md", "y.md", "z.md"];
+        for (const name of names) {
+            assertEquals(await peer.put(`inbox/${name}`, textFileData(name)), true, "The file should be written");
+        }
+        const listed = recordListings();
+        for (const name of names) await Deno.remove(join(baseDir, "inbox", name));
+        raw("inbox");
+        await sleep(REMOVAL_AND_ALL_FOLDERS_MS);
+        // pin: green today
+        assertEquals(sent(), names.map((name) => `inbox/${name} deleted`).join(","), "Every removal should be sent");
+        // red on assert: the listings of the other folder ; today gives 0
+        assertEquals(listed.filter((path) => path === join(baseDir, "inbox", "done")).length, 1, "One pass should serve all removals");
+    });
+});
+
+Deno.test("PeerStorage comparison does not look at all folders for a received removal", async () => {
+    await withComparisonFixture(async ({ peer, baseDir, watcher, raw, sent }) => {
+        const path = join(baseDir, "inbox", "received.md");
+        assertEquals(await peer.put("inbox/received.md", textFileData("received")), true, "The file should be written");
+        assertEquals(await peer.delete("inbox/received.md"), true, "The file should be removed");
+        const listed = recordListings();
+        watcher.emit("unlink", path);
+        raw("inbox");
+        await sleep(REMOVAL_AND_ALL_FOLDERS_MS);
+        assert(listed.includes(join(baseDir, "inbox")), "The folder of the event should be compared");
+        // pin: green today
+        assertEquals(listed.includes(join(baseDir, "inbox", "done")), false, "The other folders should be left alone");
+        assertEquals(sent(), "", "A received removal should not be sent back");
+    });
+});
+
+Deno.test("PeerStorage comparison of all folders stays inside the watched ones", async () => {
+    await withComparisonFixture(async ({ baseDir, raw }) => {
+        const ignored = join(baseDir, "inbox", "parts.tmp");
+        await Deno.mkdir(ignored);
+        await Deno.writeTextFile(join(ignored, "part.md"), "part");
+        const listed = recordListings();
+        await Deno.remove(join(baseDir, "inbox", "a.md"));
+        raw("inbox");
+        await sleep(REMOVAL_AND_ALL_FOLDERS_MS);
+        // red on assert: the other folder is listed ; today gives false
+        assertEquals(listed.includes(join(baseDir, "inbox", "done")), true, "The comparison of all folders should have run");
+        // pin: green today
+        assertEquals(listed.includes(ignored), false, "An ignored folder should not be listed");
+        assertEquals(listed.includes(dirname(baseDir)), false, "The folder above should not be listed");
+    });
+});
+
+Deno.test("PeerStorage comparison sends every file of a folder which went as a whole", async () => {
+    await withComparisonFixture(async ({ peer, baseDir, raw, sent }) => {
+        for (const path of ["inbox/done/one.md", "inbox/done/deep/two.md"]) {
+            assertEquals(await peer.put(path, textFileData(path)), true, "The file should be written");
+        }
+        await Deno.remove(join(baseDir, "inbox", "done"), { recursive: true });
+        raw("inbox");
+        await sleep(ONE_COMPARISON_MS);
+        // pin: green today
+        assertEquals(sent(), "inbox/done/deep/two.md deleted,inbox/done/one.md deleted", "Both files should be sent as deleted");
     });
 });
 
