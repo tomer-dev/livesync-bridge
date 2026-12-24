@@ -880,7 +880,10 @@ export class PeerStorage extends Peer {
         // Chokidar can be handed an event and report nothing. It forgets one which came while
         // it listed the folder for over a second, and it drops a new file without a word when
         // the file goes before its write wait has ended, even if this peer wrote that file.
-        // So every event is followed by a comparison of its folder with what this peer knows.
+        // A change it reports only by the file's own watch, which can miss a replacement; its
+        // listing of the folder looks at the names alone.
+        // So every event is followed by a comparison of its folder with what this peer knows:
+        // the names, and the time and size of each file as last sent or received.
         const internals = watcher as unknown as ChokidarInternals;
         const marked = new Set<string>();
         // No comparison before the inventory below: every file would look new.
@@ -926,13 +929,21 @@ export class PeerStorage extends Peer {
                     if (!watchedNames.has(entry.name) && !internals._isIgnored(path)) marked.add(path);
                     continue;
                 }
-                if (!entry.isFile || this.knownFiles.has(path) || internals._isIgnored(path)) continue;
+                if (!entry.isFile || internals._isIgnored(path)) continue;
+                const known = this.knownFiles.has(path);
+                // Without the offline scan, a change from before the start must not be sent, and it
+                // looks the same as one whose event was lost. An unsent file has its own retry.
+                if (known && (!this.config.scanOfflineChanges || this.unsent.has(path))) continue;
                 try {
                     // Not the ctime: Deno does not give it to the millisecond. A time in the
                     // future is no sign of a write either, and must not hold the file back.
-                    const { mtime } = await Deno.stat(path);
+                    const stat = await Deno.stat(path);
                     if (this.watcher !== watcher) return;
-                    if (Math.abs(Date.now() - (mtime?.getTime() ?? 0)) < WRITE_SETTLED_MS) marked.add(folder);
+                    const mtime = stat.mtime?.getTime() ?? 0;
+                    // Looked up here and not by inspect(), which resolves the path again for each file.
+                    const key = this.fileStatKey(this.toRelativePath(path), access);
+                    if (known && this.getSetting(key) === `${mtime}-${stat.size}`) continue;
+                    if (Math.abs(Date.now() - mtime) < WRITE_SETTLED_MS) marked.add(folder);
                     else await inspect(path);
                 } catch (ex) {
                     if (!(ex instanceof Deno.errors.NotFound)) failure = ex;
