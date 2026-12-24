@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   held-move-probe:
-    name: Held move (${{ matrix.code }}, ${{ matrix.mode }})
+    name: Held move (${{ matrix.code }}, ${{ matrix.mode }}, library of ${{ matrix.library }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # The code before the comparison is there to show the misses.
@@ -21,6 +21,7 @@ jobs:
       matrix:
         code: [before, after]
         mode: [free, busy]
+        library: [0, 2600]
 
     steps:
       - name: Checkout
@@ -41,4 +42,4 @@ jobs:
         run: deno install --frozen
 
       - name: Move files under the watcher
-        run: deno task probe:held-move ${{ matrix.mode }}
+        run: deno task probe:held-move ${{ matrix.mode }} ${{ matrix.library }}
