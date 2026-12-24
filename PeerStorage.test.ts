@@ -2205,6 +2205,80 @@ Deno.test("PeerStorage comparison does not wait for a file whose time is in the 
     });
 });
 
+// The program lives on after a rejection which nothing handles (main.ts); a test run does not.
+async function survivingRejections(check: () => Promise<void>) {
+    const survive = (event: PromiseRejectionEvent) => event.preventDefault();
+    globalThis.addEventListener("unhandledrejection", survive);
+    try {
+        await check();
+    } finally {
+        globalThis.removeEventListener("unhandledrejection", survive);
+    }
+}
+
+// Lets the next sends of a peer fail; the count is of all sends from now on.
+function failSends(peer: PeerStorage, failures: number) {
+    const attempts = { count: 0 };
+    const send = peer.dispatchToHub;
+    peer.dispatchToHub = (...args) => {
+        attempts.count += 1;
+        return attempts.count <= failures ? Promise.reject(new Error("controlled save failure")) : send(...args);
+    };
+    return attempts;
+}
+
+for (const change of ["sent", "deleted"] as const) {
+    Deno.test(`PeerStorage tries again when a file could not be ${change}`, async () => {
+        await survivingRejections(() => withComparisonFixture(async ({ peer, baseDir, raw, sent }) => {
+            const name = change === "sent" ? "c.md" : "a.md";
+            const attempts = failSends(peer, 1);
+            if (change === "sent") await Deno.writeTextFile(join(baseDir, "inbox", name), "a note");
+            else await Deno.remove(join(baseDir, "inbox", name));
+            raw("inbox");
+            // The first send after 1250 ms, and the retry 1250 ms after that.
+            await sleep(3500);
+            // red on assert: sent() ; today gives ""
+            assertEquals(sent(), `inbox/${name} ${change}`, "The retry should send it, once and without another event");
+            assertEquals(attempts.count, 2, "Nothing should be tried after the success");
+        }));
+    });
+}
+
+Deno.test("PeerStorage waits longer after each failed send", async () => {
+    await survivingRejections(() => withComparisonFixture(async ({ peer, baseDir, raw }) => {
+        const attempts = failSends(peer, Infinity);
+        await Deno.remove(join(baseDir, "inbox", "a.md"));
+        raw("inbox");
+        // Sends after 1.25 s, 2.5 s and 4.5 s. One a second would make at least five.
+        await sleep(6500);
+        // red on assert: more than one attempt ; today gives false
+        assertEquals(attempts.count > 2, true, "The deletion should be tried again");
+        // pin: green today
+        assertEquals(attempts.count < 5, true, "The waits should grow");
+    }));
+});
+
+Deno.test("PeerStorage offline scan sends a file whose save failed before the restart", async () => {
+    await survivingRejections(() => withComparisonFixture(async ({ peer, baseDir, raw }) => {
+        const attempts = failSends(peer, Infinity);
+        await Deno.writeTextFile(join(baseDir, "inbox", "c.md"), "a note");
+        raw("inbox");
+        await sleep(1600);
+        assertEquals(attempts.count, 1, "The save should have failed once");
+        await peer.stop();
+        // The same name finds the same stored record.
+        const restarted = makeRecordingPeer(baseDir, { ...peer.config, scanOfflineChanges: true });
+        try {
+            await restarted.peer.start();
+            await sleep(800);
+            // red on assert: the file is among those sent ; today gives false
+            assertEquals(restarted.dispatched.some(({ path }) => path === "inbox/c.md"), true, "The scan should find it unsent");
+        } finally {
+            await restarted.peer.stop();
+        }
+    }));
+});
+
 Deno.test("PeerStorage looks at a file again after its send was dropped", async () => {
     await withComparisonFixture(async ({ peer, baseDir, raw }) => {
         const path = join(baseDir, "inbox", "c.md");

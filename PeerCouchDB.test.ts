@@ -249,9 +249,26 @@ type SendFixture = {
     finish: () => Promise<void>;
     // The same, and waits for what follows as well.
     settle: () => Promise<void>;
+    // The stand-in for the database, so that a test can make a call fail.
+    database: {
+        get: () => Promise<unknown>;
+        put: (path: string, blob: Blob, info: { mtime: number }) => Promise<boolean>;
+        delete: () => Promise<boolean>;
+    };
 };
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+// The program lives on after a rejection which nothing handles (main.ts); a test run does not.
+async function survivingRejections(check: () => Promise<void>) {
+    const survive = (event: PromiseRejectionEvent) => event.preventDefault();
+    globalThis.addEventListener("unhandledrejection", survive);
+    try {
+        await check();
+    } finally {
+        globalThis.removeEventListener("unhandledrejection", survive);
+    }
+}
+
+const sleep =(ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 // A real storage peer and a real CouchDB peer behind a hub. Only the database is a stand-in;
 // its first read, which put() awaits before it saves, can be held.
@@ -278,8 +295,8 @@ async function withSendFixture(check: (fixture: SendFixture) => Promise<void>) {
     let hold = false;
     let stored: { type: "plain"; data: string[]; mtime: number } | false = false;
     const internals = source as unknown as { man: unknown; _started: { resolve(): void } };
-    internals.man = {
-        get: async () => {
+    const database = {
+        get: async (): Promise<unknown> => {
             const found = stored;
             if (hold) {
                 hold = false;
@@ -301,6 +318,7 @@ async function withSendFixture(check: (fixture: SendFixture) => Promise<void>) {
             return Promise.resolve(true);
         },
     };
+    internals.man = database;
     internals._started.resolve();
     try {
         await check({
@@ -308,6 +326,7 @@ async function withSendFixture(check: (fixture: SendFixture) => Promise<void>) {
             storage,
             path,
             saved,
+            database,
             receive: async (text) => {
                 const data: FileData = { ctime: 1_700_000_000_000, mtime: 1_700_000_002_000, size: text.length, data: [text] };
                 stored = { type: "plain", data: [text], mtime: data.mtime };
@@ -518,6 +537,94 @@ Deno.test("an unchanged file is sent once", async () => {
         assertEquals(JSON.stringify(saved), JSON.stringify(["ordinary"]), "The ordinary send should be saved once");
     });
 });
+
+for (const outcome of ["throws", "returns false"] as const) {
+    Deno.test(`a file whose save ${outcome} does not stay on record as sent`, async () => {
+        await survivingRejections(() => withSendFixture(async ({ storage, path, saved, database, settle }) => {
+            const save = database.put;
+            database.put = () => outcome === "throws"
+                ? Promise.reject(new Error("controlled save failure"))
+                : Promise.resolve(false);
+            await Deno.writeTextFile(path, "a note");
+            await storage.dispatch(path);
+            await settle();
+            // red on assert: isChanged() ; today gives false
+            assertEquals(await storage.isChanged("note.md"), true, "A start with the offline scan should find the file unsent");
+            database.put = save;
+            await storage.dispatch(path);
+            await settle();
+            // red on assert: saved ; today gives []
+            assertEquals(JSON.stringify(saved), JSON.stringify(["a note"]), "The same text should be no repeat after the failure");
+            // pin: green today
+            assertEquals(await storage.isChanged("note.md"), false, "A saved file should be on record");
+        }));
+    });
+}
+
+Deno.test("a write received during a save which fails keeps its own stat", async () => {
+    await survivingRejections(() => withSendFixture(async ({ storage, path, saved, database, receive, settle }) => {
+        let failures = 0;
+        database.put = async () => {
+            failures += 1;
+            await receive("newer, by a person");
+            throw new Error("controlled save failure");
+        };
+        await Deno.writeTextFile(path, "older, by a program");
+        await storage.dispatch(path);
+        await settle();
+        // pin: green today
+        assertEquals(await storage.isChanged("note.md"), false, "The received text should stay on record");
+        await storage.dispatch(path);
+        await settle();
+        assertEquals(failures, 1, "The received text should not be sent back");
+        assertEquals(JSON.stringify(saved), "[]", "Nothing should have been saved");
+        assertEquals(await Deno.readTextFile(path), "newer, by a person", "The file should hold the received text");
+    }));
+});
+
+for (const [returned, expected] of [["by a program", ["a note", "back again"]], ["by a received write", ["a note"]]] as const) {
+    Deno.test(`a file put back ${returned} right before its deletion is saved is not deleted`, async () => {
+        await withSendFixture(async ({ storage, path, saved, receive, settle }) => {
+            await Deno.writeTextFile(path, "a note");
+            await storage.dispatch(path);
+            await settle();
+            await Deno.remove(path);
+            const send = storage.dispatchToHub;
+            storage.dispatchToHub = async (...args) => {
+                storage.dispatchToHub = send;
+                if (returned === "by a program") await Deno.writeTextFile(path, "back again");
+                else await receive("back again");
+                await send(...args);
+            };
+            await storage.dispatchDeleted(path);
+            await settle();
+            // red on assert: saved ; today gives ["a note",false]
+            assertEquals(JSON.stringify(saved), JSON.stringify(expected), "The file is there, so only a text not yet in the database should be saved");
+            assertEquals(await Deno.readTextFile(path), "back again", "The file should stay");
+        });
+    });
+}
+
+for (const [found, expected] of [[true, 2], [false, 1]] as const) {
+    Deno.test(`a refused deletion of a note which the database ${found ? "still has" : "does not have"} is ${found ? "sent again" : "done"}`, async () => {
+        await withSendFixture(async ({ storage, path, database, settle }) => {
+            await Deno.writeTextFile(path, "a note");
+            await storage.dispatch(path);
+            await settle();
+            let deletions = 0;
+            database.delete = () => {
+                deletions += 1;
+                return Promise.resolve(false);
+            };
+            if (!found) database.get = () => Promise.resolve(false);
+            await Deno.remove(path);
+            await storage.dispatchDeleted(path);
+            await storage.dispatchDeleted(path);
+            // still has: red on assert: deletions ; today gives 1. Does not have: pin, green today
+            assertEquals(deletions, expected, "Only a deletion which has failed should be no repeat");
+        });
+    });
+}
 
 Deno.test("advanceSince retains the reconnect position when saving fails", () => {
     const peer = makeSinceSource();
