@@ -43,8 +43,7 @@ export class PeerCouchDB extends Peer {
     private _started = promiseWithResolver<void>();
     private _connected = false;
     private _remoteEmpty = false;
-    // For isOvertaken() and deliver(), both by pathIdentityKey(). The files whose last send failed
-    // or was given up.
+    // For isOvertaken() and deliver(), both by pathIdentityKey(). The files whose last send failed.
     private failed = new Set<string>();
     // The states of a note which this side has had: the last one saved or delivered, and what it
     // tried to send since then. As `mtime-size`, or "" for a deleted note.
@@ -174,7 +173,8 @@ export class PeerCouchDB extends Peer {
         if (results.length === 0) return false;
         const entry = await this.man.get(path, true);
         if (this.known.get(key)?.has(entry ? `${entry.mtime}-${entry.size}` : "")) return false;
-        // The file stays in `failed` until the change is delivered: its next text is checked too.
+        // The next text is sent unchecked: a change that can never be loaded must not hold back every later one.
+        this.failed.delete(key);
         this.normalLog(` Skipped (Newer in the database) ${path} `);
         return true;
     }

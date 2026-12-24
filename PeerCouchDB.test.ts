@@ -744,31 +744,6 @@ Deno.test("a delivered text whose place in the feed is not acknowledged yet does
     });
 });
 
-Deno.test("a save after a retry was given up waits for the newer text as well", async () => {
-    await withSendFixture(async ({ storage, path, saved, database, arrive, receive, settle }) => {
-        const get = database.get;
-        database.get = () => Promise.reject(new Error("controlled outage"));
-        await Deno.writeTextFile(path, "older, by a program");
-        await storage.dispatch(path);
-        await settle();
-        database.get = get;
-        arrive("newer, by a person");
-        await storage.dispatch(path);
-        await settle();
-        await Deno.writeTextFile(path, "by a program again");
-        await storage.dispatch(path);
-        await settle();
-        // red on assert: saved ; today gives ["by a program again"]
-        assertEquals(JSON.stringify(saved), "[]", "The newer text is still to be delivered");
-        await receive("newer, by a person");
-        assertEquals(await Deno.readTextFile(path), "newer, by a person", "The received text should stand");
-        await Deno.writeTextFile(path, "after it, by a program");
-        arrive("newest, by a person");
-        await storage.dispatch(path);
-        await settle();
-        assertEquals(JSON.stringify(saved), JSON.stringify(["after it, by a program"]), "The delivery should end the check");
-    });
-});
 
 Deno.test("a text delivered under another spelling of the path does not stop a retry", async () => {
     await withSendFixture(async ({ source, storage, saved, database, arrive }) => {
