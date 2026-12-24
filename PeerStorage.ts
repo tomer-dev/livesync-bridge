@@ -40,6 +40,58 @@ type ChokidarInternals = {
     _isIgnored(path: string): boolean;
 };
 
+// The paths of files, with an index of what is known under each folder. A folder has an
+// entry as long as there is a known file somewhere below it.
+class KnownFiles {
+    private files = new Set<string>();
+    private children = new Map<string, Set<string>>();
+
+    has(path: string) {
+        return this.files.has(path);
+    }
+    add(path: string) {
+        if (this.files.has(path)) return;
+        this.files.add(path);
+        let child = path;
+        for (let folder = dirname(child); folder !== child; folder = dirname(child)) {
+            const siblings = this.children.get(folder);
+            if (siblings) {
+                siblings.add(child);
+                return;
+            }
+            this.children.set(folder, new Set([child]));
+            child = folder;
+        }
+    }
+    delete(path: string) {
+        if (!this.files.delete(path)) return;
+        // A path can be known as a file and as a folder when one has replaced the other.
+        let child = path;
+        while (!this.files.has(child) && !this.children.has(child)) {
+            const folder = dirname(child);
+            const siblings = this.children.get(folder);
+            if (!siblings) return;
+            siblings.delete(child);
+            if (siblings.size > 0) return;
+            this.children.delete(folder);
+            child = folder;
+        }
+    }
+    clear() {
+        this.files.clear();
+        this.children.clear();
+    }
+    // The known files and the folders with known files directly under a folder.
+    under(folder: string): Iterable<string> {
+        return this.children.get(folder) ?? [];
+    }
+    // The path itself if it is a known file, and every known file below it.
+    *filesAt(path: string): Generator<string> {
+        if (this.files.has(path)) yield path;
+        for (const child of this.under(path)) yield* this.filesAt(child);
+    }
+}
+
 export class PeerStorage extends Peer {
     declare config: PeerStorageConf;
     // The platform's path separator; a field so tests can simulate Windows on any OS.
@@ -49,8 +101,10 @@ export class PeerStorage extends Peer {
     // removed parent, so retain file paths to emulate the missing child events.
     // The children cannot be enumerated from disk after their folder has gone.
     // With Chokidar, each folder with an event is compared with these paths.
-    private knownFiles = new Set<string>();
+    private knownFiles = new KnownFiles();
     private folderComparison?: ReturnType<typeof setTimeout>;
+    // Set while Chokidar watches.
+    private compareAllFolders?: () => void;
     private readyDenoWatcher?: Deno.FsWatcher;
     private readyChokidarWatcher?: chokidar.FSWatcher;
 
@@ -437,6 +491,9 @@ export class PeerStorage extends Peer {
             if (!repeating && isCurrent()) {
                 // Before the send: the file can come back, with its old time and size, during it.
                 this.setSetting(this.fileStatKey(path, access), "");
+                // It can be half of a move, whose other half had no event. A mover puts the new
+                // name in place no later than it takes the old one away, so the file is there now.
+                this.compareAllFolders?.();
                 this.sendLog(`${path} delete detected`);
                 await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), false);
             }
@@ -576,8 +633,7 @@ export class PeerStorage extends Peer {
                 } else if (!existence || (existence.isDirectory && event.kind === "remove")) {
                     // Emulate only file deletions: the parent path is a watcher hint, not
                     // a document to delete. A recreated parent can still have missing children.
-                    const prefix = path.endsWith(SEPARATOR) ? path : `${path}${SEPARATOR}`;
-                    const candidates = [...this.knownFiles].filter((file) => file === path || file.startsWith(prefix));
+                    const candidates = [...this.knownFiles.filesAt(path)];
                     await Promise.all(candidates.map((file) => this.dispatchDeleted(file, isCurrent)));
                 }
             });
@@ -760,7 +816,7 @@ export class PeerStorage extends Peer {
         const marked = new Set<string>();
         // No comparison before the inventory below: every file would look new.
         let comparing = true;
-        const compare = async (folder: string) => {
+        const compare = async (folder: string, watched: Record<string, string[]>) => {
             const entries = new Map<string, Deno.DirEntry>();
             try {
                 for await (const entry of Deno.readDir(folder)) entries.set(entry.name, entry);
@@ -776,9 +832,8 @@ export class PeerStorage extends Peer {
             }
             // A file which could not be looked at does not keep the others waiting.
             let failure: unknown;
-            const prefix = folder.endsWith(SEPARATOR) ? folder : `${folder}${SEPARATOR}`;
-            for (const file of [...this.knownFiles]) {
-                if (!file.startsWith(prefix) || entries.has(file.slice(prefix.length).split(SEPARATOR)[0])) continue;
+            const absent = [...this.knownFiles.under(folder)].filter((path) => !entries.has(basename(path)));
+            for (const file of absent.flatMap((path) => [...this.knownFiles.filesAt(path)])) {
                 try {
                     await Deno.stat(file);
                     continue;
@@ -794,12 +849,12 @@ export class PeerStorage extends Peer {
             }
             // The names under the folder, not an entry of the path's own: `_remove` leaves one
             // behind for a file whose `add` was pending.
-            const watched = new Set(watcher.getWatched()[folder]);
+            const watchedNames = new Set(watched[folder]);
             for (const entry of entries.values()) {
                 const path = join(folder, entry.name);
                 if (entry.isDirectory) {
                     // The events inside a folder which Chokidar has missed as a whole do not arrive.
-                    if (!watched.has(entry.name) && !internals._isIgnored(path)) marked.add(path);
+                    if (!watchedNames.has(entry.name) && !internals._isIgnored(path)) marked.add(path);
                     continue;
                 }
                 if (!entry.isFile || this.knownFiles.has(path) || internals._isIgnored(path)) continue;
@@ -824,11 +879,14 @@ export class PeerStorage extends Peer {
             const folders = new Set([...marked, ...failed]);
             marked.clear();
             failed.clear();
+            // Once a pass: Chokidar builds and sorts the whole list at every call.
+            let watched: Record<string, string[]> | undefined;
             try {
                 for (const folder of folders) {
                     if (this.watcher !== watcher) return;
                     try {
-                        await compare(folder);
+                        watched ??= watcher.getWatched();
+                        await compare(folder, watched);
                     } catch (ex) {
                         failed.add(folder);
                         Logger(ex, LOG_LEVEL_VERBOSE);
@@ -851,6 +909,14 @@ export class PeerStorage extends Peer {
                 this.folderComparison = setTimeout(compareAll, retryDelay);
                 retryDelay = Math.min(retryDelay * 2, LONGEST_RETRY_DELAY_MS);
             }
+        };
+        this.compareAllFolders = () => {
+            if (this.watcher !== watcher) return;
+            for (const folder of Object.keys(watcher.getWatched())) {
+                // Chokidar has an entry for the folder above the one it watches, too.
+                if (!this.isOutsideBaseDir(this.toRelativePath(folder))) marked.add(folder);
+            }
+            compareMarked();
         };
         // Files which came, went or were replaced while the inventory below runs.
         let duringInventory: Set<string> | undefined = new Set();
