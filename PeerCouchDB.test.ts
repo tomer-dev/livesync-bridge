@@ -1,4 +1,6 @@
+import { join } from "@std/path";
 import { LOG_LEVEL_NOTICE } from "octagonal-wheels/common/logger";
+import { serialized } from "octagonal-wheels/concurrency/lock";
 import type { DispatchFun } from "./Peer.ts";
 import { PeerCouchDB } from "./PeerCouchDB.ts";
 import { PeerStorage } from "./PeerStorage.ts";
@@ -232,6 +234,198 @@ for (const deleted of [false, true]) {
         assertEquals(attempts, 2, "A successful retry must still suppress repeats");
     });
 }
+
+type SendFixture = {
+    source: PeerCouchDB;
+    storage: PeerStorage;
+    path: string;
+    // What reached the database, in order; `false` is a deletion.
+    saved: (string | false)[];
+    // Puts a text into the database the way another device does, and delivers it.
+    receive: (text: string) => Promise<void>;
+    // Starts sending the file and returns while the send waits for the database.
+    holdSend: () => Promise<void>;
+    // Lets the held send go on and waits until everything queued for the file is done.
+    finish: () => Promise<void>;
+};
+
+// A real storage peer and a real CouchDB peer behind a hub. Only the database is a stand-in;
+// its first read, which put() awaits before it saves, can be held.
+async function withSendFixture(check: (fixture: SendFixture) => Promise<void>) {
+    const baseDir = await Deno.makeTempDir({ prefix: "peer-couchdb-send-" });
+    const path = join(baseDir, "note.md");
+    const identity = { pathNormalizationVersion: 1, handleFilenameCaseSensitive: true } as const;
+    const hub = new Hub({ peers: [] });
+    const { peer: source } = makeSource(hub.dispatch.bind(hub), identity);
+    const storage = new PeerStorage(
+        { type: "storage", name: `test-storage-${crypto.randomUUID()}`, baseDir, ...identity },
+        hub.dispatch.bind(hub),
+    );
+    const settings = new Map<string, string>();
+    storage.setSetting = (key, value) => {
+        settings.set(key, value);
+    };
+    storage.getSetting = (key) => settings.get(key) ?? null;
+    hub.peers = [source, storage];
+
+    const saved: (string | false)[] = [];
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let hold = false;
+    let stored: { type: "plain"; data: string[]; mtime: number } | false = false;
+    const internals = source as unknown as { man: unknown; _started: { resolve(): void } };
+    internals.man = {
+        get: async () => {
+            const found = stored;
+            if (hold) {
+                hold = false;
+                reached.resolve();
+                await release.promise;
+            }
+            return found;
+        },
+        getByMeta: (entry: unknown) => Promise.resolve(entry),
+        put: async (_path: string, blob: Blob, info: { mtime: number }) => {
+            const text = await blob.text();
+            stored = { type: "plain", data: [text], mtime: info.mtime };
+            saved.push(text);
+            return true;
+        },
+        delete: () => {
+            stored = false;
+            saved.push(false);
+            return Promise.resolve(true);
+        },
+    };
+    internals._started.resolve();
+    try {
+        await check({
+            source,
+            storage,
+            path,
+            saved,
+            receive: async (text) => {
+                const data: FileData = { ctime: 1_700_000_000_000, mtime: 1_700_000_002_000, size: text.length, data: [text] };
+                stored = { type: "plain", data: [text], mtime: data.mtime };
+                await source.dispatch("note.md", data);
+            },
+            holdSend: async () => {
+                hold = true;
+                await storage.dispatch(path);
+                await reached.promise;
+            },
+            finish: async () => {
+                release.resolve();
+                await serialized(path, () => Promise.resolve());
+            },
+        });
+    } finally {
+        release.resolve();
+        await serialized(path, () => Promise.resolve());
+        await Deno.remove(baseDir, { recursive: true });
+    }
+}
+
+Deno.test("a text read before a newer one was received is not sent over it", async () => {
+    await withSendFixture(async ({ storage, path, saved, receive, holdSend, finish }) => {
+        await Deno.writeTextFile(path, "older, by a program");
+        await holdSend();
+        await receive("newer, by a person");
+        await finish();
+        // red on assert: saved ; today gives ["older, by a program"]
+        assertEquals(JSON.stringify(saved), "[]", "The older text must not be saved over the newer one");
+        assertEquals(await Deno.readTextFile(path), "newer, by a person", "The file should hold the received text");
+
+        // The received write has a file event of its own.
+        await storage.dispatch(path);
+        await finish();
+        assertEquals(JSON.stringify(saved), "[]", "The received text is in the database already");
+    });
+});
+
+Deno.test("a dropped send does not hold back the same text later", async () => {
+    await withSendFixture(async ({ storage, path, saved, receive, holdSend, finish }) => {
+        await Deno.writeTextFile(path, "older, by a program");
+        await holdSend();
+        await receive("newer, by a person");
+        await finish();
+        await Deno.writeTextFile(path, "older, by a program");
+        await storage.dispatch(path);
+        await finish();
+        // pin: green today, where the one save is the wrong one
+        assertEquals(JSON.stringify(saved), JSON.stringify(["older, by a program"]), "The text written again should be saved once");
+    });
+});
+
+Deno.test("a text received again after a dropped send is written to the file", async () => {
+    await withSendFixture(async ({ path, saved, receive, holdSend, finish }) => {
+        await Deno.writeTextFile(path, "older, by a program");
+        await holdSend();
+        await Deno.writeTextFile(path, "replaced by another program");
+        await finish();
+        // red on assert: saved ; today gives ["older, by a program"]
+        assertEquals(JSON.stringify(saved), "[]", "The replaced text must not be saved");
+        await receive("older, by a program");
+        assertEquals(await Deno.readTextFile(path), "older, by a program", "A text which was never sent is no repeat");
+    });
+});
+
+Deno.test("a file replaced by another program before its send is sent once with its new text", async () => {
+    await withSendFixture(async ({ storage, path, saved, holdSend, finish }) => {
+        await Deno.writeTextFile(path, "older, by a program");
+        await holdSend();
+        await Deno.writeTextFile(path, "replaced by another program");
+        assertEquals(await storage.isChanged("note.md"), true, "The replacement's own event must get through");
+        await storage.dispatch(path);
+        await finish();
+        // red on assert: saved ; today gives ["older, by a program","replaced by another program"]
+        assertEquals(JSON.stringify(saved), JSON.stringify(["replaced by another program"]), "Only the new text should be saved, once");
+    });
+});
+
+Deno.test("a file replaced right after it was read is still seen as changed", async () => {
+    await withSendFixture(async ({ storage, path, saved, finish }) => {
+        await Deno.writeTextFile(path, "older, by a program");
+        const read = storage.get.bind(storage);
+        storage.get = async (...args) => {
+            const data = await read(...args);
+            storage.get = read;
+            await Deno.writeTextFile(path, "replaced by another program");
+            return data;
+        };
+        await storage.dispatch(path);
+        await finish();
+        // red on assert: isChanged() ; today gives false, the replacement's stat is on record
+        assertEquals(await storage.isChanged("note.md"), true, "The stat on record must be that of the text which was read");
+        // red on assert: saved ; today gives ["older, by a program"]
+        assertEquals(JSON.stringify(saved), "[]", "The replaced text must not be saved");
+    });
+});
+
+Deno.test("a file gone before its send leaves only its deletion", async () => {
+    await withSendFixture(async ({ storage, path, saved, holdSend, finish }) => {
+        await Deno.writeTextFile(path, "short-lived");
+        await holdSend();
+        await Deno.remove(path);
+        const deleting = storage.dispatchDeleted(path);
+        await finish();
+        await deleting;
+        // red on assert: saved ; today gives ["short-lived",false]
+        assertEquals(JSON.stringify(saved), "[false]", "Only the deletion should reach the database");
+    });
+});
+
+Deno.test("an unchanged file is sent once", async () => {
+    await withSendFixture(async ({ storage, path, saved, holdSend, finish }) => {
+        await Deno.writeTextFile(path, "ordinary");
+        await holdSend();
+        await finish();
+        await storage.dispatch(path);
+        await finish();
+        // pin: green today
+        assertEquals(JSON.stringify(saved), JSON.stringify(["ordinary"]), "The ordinary send should be saved once");
+    });
+});
 
 Deno.test("advanceSince retains the reconnect position when saving fails", () => {
     const peer = makeSinceSource();
