@@ -1,0 +1,44 @@
+name: Held move probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - tmr-2177-folder-check
+
+permissions:
+  contents: read
+
+jobs:
+  held-move-probe:
+    name: Held move (${{ matrix.code }}, ${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # The code before the comparison is there to show the misses.
+    continue-on-error: ${{ matrix.code == 'before' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [before, after]
+        mode: [free, busy]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Take the peer from before the comparison
+        if: matrix.code == 'before'
+        run: git checkout 1ceab7fd2ba7dd9021b351e9744503188fbed653 -- Peer.ts PeerStorage.ts
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.7
+
+      - name: Install the locked dependencies
+        run: deno install --frozen
+
+      - name: Move files under the watcher
+        run: deno task probe:held-move ${{ matrix.mode }}

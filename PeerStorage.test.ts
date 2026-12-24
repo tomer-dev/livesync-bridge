@@ -205,6 +205,19 @@ class ControlledChokidarWatcher {
     closeCalls = 0;
     closeResolved = false;
     unhandledErrors: unknown[] = [];
+    watched: Record<string, string[]> = {};
+
+    // The three members of Chokidar which PeerStorage calls when it compares a folder.
+    getWatched() {
+        return this.watched;
+    }
+    _isIgnored(_path: string) {
+        return false;
+    }
+    // Chokidar reports a name it is made to forget, so the comparison always gets a second report.
+    _remove(directory: string, item: string) {
+        this.emit("unlink", join(directory, item));
+    }
 
     constructor() {
         this.closePromise = new Promise((resolve) => {
@@ -1694,4 +1707,244 @@ Deno.test("PeerStorage preserves data after an outgoing read fails", async () =>
         await serialized(path, () => Promise.resolve());
         await Deno.remove(baseDir, { recursive: true });
     }
+});
+
+type ComparisonFixture = {
+    peer: PeerStorage;
+    baseDir: string;
+    watcher: ControlledChokidarWatcher;
+    // A bare raw event of a folder: Chokidar was handed a file event and reported nothing itself.
+    raw: (folder: string) => void;
+    // Everything sent so far, in a fixed order.
+    sent: () => string;
+    dispatched: { path: string; data: FileData | false }[];
+};
+
+// One comparison (1000 ms after the event), the 250 ms before a dispatch, and the same again for a double.
+const ONE_COMPARISON_MS = 2000;
+const TWO_COMPARISONS_MS = 3000;
+
+async function withComparisonFixture(check: (fixture: ComparisonFixture) => Promise<void>) {
+    const originalWatch = chokidar.watch;
+    const originalReadDir = Deno.readDir;
+    const baseDir = await Deno.makeTempDir({ prefix: "peer-storage-comparison-" });
+    const inbox = join(baseDir, "inbox");
+    const watchers: ControlledChokidarWatcher[] = [];
+    chokidar.watch = (() => {
+        const watcher = new ControlledChokidarWatcher();
+        watcher.watched = { [baseDir]: ["inbox"], [inbox]: ["a.md", "done"], [join(inbox, "done")]: [] };
+        // Closing is not under test here.
+        watcher.finishClose();
+        watchers.push(watcher);
+        return watcher as unknown as ReturnType<typeof chokidar.watch>;
+    }) as typeof chokidar.watch;
+    const { peer, dispatched } = makeRecordingPeer(baseDir, {
+        useChokidar: true,
+        pathNormalizationVersion: 1,
+        ignore: ["**/*.tmp"],
+    });
+    try {
+        await Deno.mkdir(join(inbox, "done"), { recursive: true });
+        await Deno.writeTextFile(join(inbox, "a.md"), "note");
+        await peer.start();
+        const watcher = watchers[0];
+        await check({
+            peer,
+            baseDir,
+            watcher,
+            raw: (folder) => watcher.emit("raw", "rename", "", { watchedPath: join(baseDir, ...folder.split("/")) }),
+            sent: () => dispatched.map(({ path, data }) => `${path} ${data === false ? "deleted" : "sent"}`).sort().join(","),
+            dispatched,
+        });
+    } finally {
+        Deno.readDir = originalReadDir;
+        chokidar.watch = originalWatch;
+        await peer.stop();
+        await sleep(300);
+        await Deno.remove(baseDir, { recursive: true });
+    }
+}
+
+async function moveByLink(baseDir: string, from: string, to: string) {
+    await Deno.link(join(baseDir, from), join(baseDir, to));
+    await Deno.remove(join(baseDir, from));
+}
+
+Deno.test("PeerStorage comparison sends both halves of a move which Chokidar held back", async () => {
+    await withComparisonFixture(async ({ baseDir, raw, sent }) => {
+        await moveByLink(baseDir, "inbox/a.md", "inbox/done/b.md");
+        raw("inbox/done");
+        raw("inbox");
+        await sleep(ONE_COMPARISON_MS);
+        // red on assert: sent() ; today gives ""
+        assertEquals(sent(), "inbox/a.md deleted,inbox/done/b.md sent", "Both halves should be sent, each once");
+    });
+});
+
+Deno.test("PeerStorage comparison does not repeat what Chokidar reports itself", async () => {
+    await withComparisonFixture(async ({ baseDir, watcher, raw, sent }) => {
+        await moveByLink(baseDir, "inbox/a.md", "inbox/done/b.md");
+        const report = () => {
+            watcher.emit("unlink", join(baseDir, "inbox", "a.md"));
+            watcher.emit("add", join(baseDir, "inbox", "done", "b.md"));
+        };
+        raw("inbox/done");
+        raw("inbox");
+        report();
+        await sleep(ONE_COMPARISON_MS);
+        // pin: green today
+        assertEquals(sent(), "inbox/a.md deleted,inbox/done/b.md sent", "An own report before the comparison should be sent once");
+        report();
+        await sleep(600);
+        // pin: green today
+        assertEquals(sent(), "inbox/a.md deleted,inbox/done/b.md sent", "A late own report should not be sent again");
+    });
+});
+
+Deno.test("PeerStorage comparison reports no deletion from a folder it cannot read", async () => {
+    await withComparisonFixture(async ({ baseDir, raw, sent }) => {
+        const inbox = join(baseDir, "inbox");
+        const originalReadDir = Deno.readDir;
+        Deno.readDir = ((path: string | URL) => {
+            if (path === inbox) throw new Deno.errors.PermissionDenied("controlled permission failure");
+            return originalReadDir(path);
+        }) as typeof Deno.readDir;
+        await Deno.remove(join(inbox, "a.md"));
+        raw("inbox");
+        await sleep(ONE_COMPARISON_MS);
+        // pin: green today
+        assertEquals(sent(), "", "An unreadable folder should not count as an empty one");
+
+        Deno.readDir = originalReadDir;
+        raw("inbox");
+        await sleep(ONE_COMPARISON_MS);
+        // red on assert: sent() ; today gives ""
+        assertEquals(sent(), "inbox/a.md deleted", "The next event should send the deletion once the folder can be read");
+    });
+});
+
+Deno.test("PeerStorage comparison sends no deletion of a file which came back", async () => {
+    await withComparisonFixture(async ({ baseDir, raw, sent }) => {
+        const path = join(baseDir, "inbox", "a.md");
+        await Deno.remove(path);
+        raw("inbox");
+        await Deno.writeTextFile(path, "note");
+        await sleep(ONE_COMPARISON_MS);
+        // pin: green today
+        assertEquals(sent(), "", "A file which is there again should not be deleted");
+    });
+});
+
+Deno.test("PeerStorage comparison sends nothing for an ignored path", async () => {
+    await withComparisonFixture(async ({ baseDir, raw, sent }) => {
+        await Deno.writeTextFile(join(baseDir, "inbox", "part.tmp"), "half");
+        raw("inbox");
+        await sleep(ONE_COMPARISON_MS);
+        // pin: green today
+        assertEquals(sent(), "", "An ignored file should stay local");
+    });
+});
+
+Deno.test("PeerStorage comparison ends with its watcher", async () => {
+    await withComparisonFixture(async ({ peer, baseDir, raw, sent }) => {
+        await moveByLink(baseDir, "inbox/a.md", "inbox/done/b.md");
+        raw("inbox");
+        await peer.stop();
+        raw("inbox/done");
+        await sleep(ONE_COMPARISON_MS);
+        // pin: green today
+        assertEquals(sent(), "", "A stopped watcher should send nothing");
+
+        await peer.start();
+        await moveByLink(baseDir, "inbox/done/b.md", "inbox/c.md");
+        raw("inbox/done");
+        raw("inbox");
+        await sleep(ONE_COMPARISON_MS);
+        // pin: green today
+        assertEquals(sent(), "", "A replaced watcher should send nothing");
+    });
+});
+
+Deno.test("PeerStorage comparison runs once more for any number of events during a comparison", async () => {
+    await withComparisonFixture(async ({ baseDir, raw }) => {
+        const inbox = join(baseDir, "inbox");
+        const originalReadDir = Deno.readDir;
+        const release = Promise.withResolvers<void>();
+        let comparisons = 0;
+        Deno.readDir = ((path: string | URL) => {
+            if (path !== inbox) return originalReadDir(path);
+            comparisons += 1;
+            return (async function* () {
+                await release.promise;
+                yield* originalReadDir(path);
+            })();
+        }) as typeof Deno.readDir;
+        try {
+            raw("inbox");
+            await sleep(1500);
+            // red on assert: comparisons ; today gives 0
+            assertEquals(comparisons, 1, "One comparison should be running");
+            raw("inbox");
+            raw("inbox");
+        } finally {
+            release.resolve();
+        }
+        await sleep(TWO_COMPARISONS_MS);
+        assertEquals(comparisons, 2, "Two events during a comparison should lead to one more");
+    });
+});
+
+Deno.test("PeerStorage comparison sends a received file which is moved before Chokidar has reported it", async () => {
+    await withComparisonFixture(async ({ peer, baseDir, raw, sent }) => {
+        assertEquals(await peer.put("inbox/received.md", textFileData("received")), true, "The file should be written");
+        raw("inbox");
+        await moveByLink(baseDir, "inbox/received.md", "inbox/done/received.md");
+        raw("inbox/done");
+        raw("inbox");
+        await sleep(TWO_COMPARISONS_MS);
+        // red on assert: sent() ; today gives ""
+        assertEquals(sent(), "inbox/done/received.md sent,inbox/received.md deleted", "Both halves should be sent, each once");
+    });
+});
+
+Deno.test("PeerStorage comparison sends nothing for a file which came and went unsent", async () => {
+    await withComparisonFixture(async ({ baseDir, raw, sent }) => {
+        const path = join(baseDir, "inbox", "short.md");
+        await Deno.writeTextFile(path, "short");
+        raw("inbox");
+        await Deno.remove(path);
+        raw("inbox");
+        await sleep(TWO_COMPARISONS_MS);
+        // pin: green today
+        assertEquals(sent(), "", "A file which was never sent needs no deletion");
+    });
+});
+
+Deno.test("PeerStorage comparison enters a new folder which Chokidar does not know", async () => {
+    await withComparisonFixture(async ({ baseDir, raw, sent }) => {
+        await Deno.mkdir(join(baseDir, "inbox", "new"));
+        await Deno.writeTextFile(join(baseDir, "inbox", "new", "c.md"), "new");
+        raw("inbox");
+        await sleep(TWO_COMPARISONS_MS);
+        // red on assert: sent() ; today gives ""
+        assertEquals(sent(), "inbox/new/c.md sent", "The file in the new folder should be sent once");
+    });
+});
+
+Deno.test("PeerStorage comparison leaves a file alone until it has been still for 500 ms", async () => {
+    await withComparisonFixture(async ({ baseDir, raw, sent, dispatched }) => {
+        const path = join(baseDir, "inbox", "growing.md");
+        await Deno.writeTextFile(path, "first");
+        raw("inbox");
+        await sleep(750);
+        await Deno.writeTextFile(path, "first and second");
+        await sleep(950);
+        // pin: green today
+        assertEquals(sent(), "", "A file which has just been written should not be sent yet");
+        await sleep(1300);
+        // red on assert: the contents sent ; today gives "[]"
+        assertEquals(JSON.stringify(outgoingContents(dispatched)),
+            JSON.stringify([{ path: "inbox/growing.md", content: "first and second" }]),
+            "The finished file should be sent once");
+    });
 });
