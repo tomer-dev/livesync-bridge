@@ -245,9 +245,13 @@ type SendFixture = {
     receive: (text: string) => Promise<void>;
     // Starts sending the file and returns while the send waits for the database.
     holdSend: () => Promise<void>;
-    // Lets the held send go on and waits until everything queued for the file is done.
+    // Lets the held send go on and waits until it is done. What follows it is still 250 ms away.
     finish: () => Promise<void>;
+    // The same, and waits for what follows as well.
+    settle: () => Promise<void>;
 };
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 // A real storage peer and a real CouchDB peer behind a hub. Only the database is a stand-in;
 // its first read, which put() awaits before it saves, can be held.
@@ -318,16 +322,20 @@ async function withSendFixture(check: (fixture: SendFixture) => Promise<void>) {
                 release.resolve();
                 await serialized(path, () => Promise.resolve());
             },
+            settle: async () => {
+                release.resolve();
+                await sleep(1000);
+            },
         });
     } finally {
         release.resolve();
-        await serialized(path, () => Promise.resolve());
+        await sleep(600);
         await Deno.remove(baseDir, { recursive: true });
     }
 }
 
 Deno.test("a text read before a newer one was received is not sent over it", async () => {
-    await withSendFixture(async ({ storage, path, saved, receive, holdSend, finish }) => {
+    await withSendFixture(async ({ storage, path, saved, receive, holdSend, finish, settle }) => {
         await Deno.writeTextFile(path, "older, by a program");
         await holdSend();
         await receive("newer, by a person");
@@ -338,21 +346,42 @@ Deno.test("a text read before a newer one was received is not sent over it", asy
 
         // The received write has a file event of its own.
         await storage.dispatch(path);
-        await finish();
+        await settle();
         assertEquals(JSON.stringify(saved), "[]", "The received text is in the database already");
     });
 });
 
+Deno.test("a dropped send does not make an echo of the text received meanwhile", async () => {
+    await withSendFixture(async ({ storage, path, receive, holdSend, settle }) => {
+        await Deno.writeTextFile(path, "older, by a program");
+        await holdSend();
+        await receive("newer, by a person");
+        let sends = 0;
+        const send = storage.dispatchToHub;
+        storage.dispatchToHub = (...args) => {
+            sends += 1;
+            return send(...args);
+        };
+        await settle();
+        await storage.dispatch(path);
+        await settle();
+        // red on assert: sends ; today gives 1
+        assertEquals(sends, 0, "The received text should stay on record as a repeat");
+    });
+});
+
 Deno.test("a dropped send does not hold back the same text later", async () => {
-    await withSendFixture(async ({ storage, path, saved, receive, holdSend, finish }) => {
+    await withSendFixture(async ({ storage, path, saved, receive, holdSend, finish, settle }) => {
         await Deno.writeTextFile(path, "older, by a program");
         await holdSend();
         await receive("newer, by a person");
         await finish();
+        // red without the look at the file before the save: gives ["older, by a program"]
+        assertEquals(JSON.stringify(saved), "[]", "The first send should be dropped");
         await Deno.writeTextFile(path, "older, by a program");
         await storage.dispatch(path);
-        await finish();
-        // pin: green today, where the one save is the wrong one
+        await settle();
+        // pin: green today
         assertEquals(JSON.stringify(saved), JSON.stringify(["older, by a program"]), "The text written again should be saved once");
     });
 });
@@ -371,15 +400,78 @@ Deno.test("a text received again after a dropped send is written to the file", a
 });
 
 Deno.test("a file replaced by another program before its send is sent once with its new text", async () => {
-    await withSendFixture(async ({ storage, path, saved, holdSend, finish }) => {
+    await withSendFixture(async ({ storage, path, saved, holdSend, settle }) => {
         await Deno.writeTextFile(path, "older, by a program");
         await holdSend();
         await Deno.writeTextFile(path, "replaced by another program");
         assertEquals(await storage.isChanged("note.md"), true, "The replacement's own event must get through");
         await storage.dispatch(path);
-        await finish();
+        await settle();
         // red on assert: saved ; today gives ["older, by a program","replaced by another program"]
         assertEquals(JSON.stringify(saved), JSON.stringify(["replaced by another program"]), "Only the new text should be saved, once");
+    });
+});
+
+Deno.test("a file replaced before its send is sent although no event reports it", async () => {
+    await withSendFixture(async ({ path, saved, holdSend, settle }) => {
+        await Deno.writeTextFile(path, "older, by a program");
+        await holdSend();
+        await Deno.writeTextFile(path, "replaced by another program");
+        await settle();
+        // red on assert: saved ; today gives []
+        assertEquals(JSON.stringify(saved), JSON.stringify(["replaced by another program"]), "The dropped send should be followed by a look at the file");
+    });
+});
+
+Deno.test("a file gone before its send is sent as deleted although no event reports it", async () => {
+    await withSendFixture(async ({ path, saved, holdSend, settle }) => {
+        await Deno.writeTextFile(path, "short-lived");
+        await holdSend();
+        await Deno.remove(path);
+        await settle();
+        // red on assert: saved ; today gives []
+        assertEquals(JSON.stringify(saved), "[false]", "The dropped send should be followed by the deletion");
+    });
+});
+
+Deno.test("a look which fails before a send drops the send and looks again", async () => {
+    await withSendFixture(async ({ path, saved, holdSend, settle }) => {
+        await Deno.writeTextFile(path, "older, by a program");
+        await holdSend();
+        await Deno.writeTextFile(path, "replaced by another program");
+        const originalStat = Deno.stat;
+        let failures = 0;
+        Deno.stat = ((target: string | URL) =>
+            target === path && failures++ === 0
+                ? Promise.reject(new Error("controlled I/O failure"))
+                : originalStat(target)) as typeof Deno.stat;
+        try {
+            await settle();
+        } finally {
+            Deno.stat = originalStat;
+        }
+        assert(failures > 0, "The controlled failure should have been met");
+        // red on assert: saved ; today gives ["older, by a program"]
+        assertEquals(JSON.stringify(saved), JSON.stringify(["replaced by another program"]), "Only the text of the second look should be saved");
+    });
+});
+
+Deno.test("a dropped text which comes back with its old time is sent", async () => {
+    await withSendFixture(async ({ storage, path, saved, holdSend, finish, settle }) => {
+        const time = new Date(1_700_000_001_000);
+        await Deno.writeTextFile(path, "older, by a program");
+        await Deno.utime(path, time, time);
+        await holdSend();
+        await Deno.writeTextFile(path, "replaced by another program");
+        await finish();
+        await Deno.writeTextFile(path, "older, by a program");
+        await Deno.utime(path, time, time);
+        // red on assert: isChanged() ; today gives false
+        assertEquals(await storage.isChanged("note.md"), true, "The stat of a text which was not delivered should not stay on record");
+        await storage.dispatch(path);
+        await settle();
+        // pin: green today
+        assertEquals(JSON.stringify(saved), JSON.stringify(["older, by a program"]), "The text which came back should be saved once");
     });
 });
 
@@ -403,12 +495,12 @@ Deno.test("a file replaced right after it was read is still seen as changed", as
 });
 
 Deno.test("a file gone before its send leaves only its deletion", async () => {
-    await withSendFixture(async ({ storage, path, saved, holdSend, finish }) => {
+    await withSendFixture(async ({ storage, path, saved, holdSend, settle }) => {
         await Deno.writeTextFile(path, "short-lived");
         await holdSend();
         await Deno.remove(path);
         const deleting = storage.dispatchDeleted(path);
-        await finish();
+        await settle();
         await deleting;
         // red on assert: saved ; today gives ["short-lived",false]
         assertEquals(JSON.stringify(saved), "[false]", "Only the deletion should reach the database");
