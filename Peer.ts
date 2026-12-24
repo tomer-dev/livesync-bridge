@@ -112,9 +112,11 @@ export abstract class Peer {
         return false;
     }
     // isRepeating() records a text before it is delivered. One which was not delivered is no
-    // repeat when it comes again. The other paths keep theirs: they stop echoes.
-    protected forgetRepeat(path: string, policy?: PathComparisonSettings) {
-        this.cache.set(this.pathIdentityKey(path, policy), "");
+    // repeat when it comes again. A newer text recorded since then stays: it stops an echo.
+    protected async forgetRepeat(path: string, data: FileData, policy?: PathComparisonSettings) {
+        const key = this.pathIdentityKey(path, policy);
+        const d = await computeHash(data.data);
+        if (this.cache.get(key) === d) this.cache.set(key, "");
     }
     receiveLog(message: string, level?: LOG_LEVEL) {
         Logger(`[${this.config.name}] <-- ${message}`, level ?? LOG_LEVEL_INFO);

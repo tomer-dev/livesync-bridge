@@ -177,9 +177,9 @@ export class PeerCouchDB extends Peer {
                 }
             }
         }
-        // Whatever replaced the file came from the database or has an event of its own.
+        // The source looks at the file again after this, and sends what is there then.
         if (data.isStillOnDisk && !await data.isStillOnDisk()) {
-            this.forgetRepeat(pathSrc);
+            await this.forgetRepeat(pathSrc, data);
             this.normalLog(` Skipped (Changed) ${path} `);
             return false;
         }
