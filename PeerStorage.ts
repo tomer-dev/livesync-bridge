@@ -1,7 +1,7 @@
 import { PeerStorageConf, FileData } from "./types.ts";
 import { delay, getDocData } from "@vrtmrz/livesync-commonlib/compat/common/utils";
 import { isPlainText } from "@vrtmrz/livesync-commonlib/compat/string_and_binary/path";
-import { parse, format, relative, dirname, resolve, SEPARATOR, isAbsolute } from "@std/path";
+import { parse, format, relative, basename, dirname, join, resolve, SEPARATOR, isAbsolute } from "@std/path";
 import { format as posixFormat, parse as posixParse } from "@std/path/posix";
 import { scheduleOnceIfDuplicated, withLock } from "octagonal-wheels/concurrency/lock";
 import { DispatchFun, Peer, PeerHealth } from "./Peer.ts";
@@ -24,6 +24,20 @@ import {
 // ignoring at all are usually dot-directories, such as `.git`.
 const IGNORE_MATCH_OPTIONS = { dot: true } as const;
 
+// Chokidar holds an event which comes while it lists the folder, and drops it after
+// this time. What it reports itself, it has normally reported by then.
+const FOLDER_COMPARISON_DELAY_MS = 1000;
+// How long a file must have been left alone before it is sent.
+const WRITE_SETTLED_MS = 500;
+
+// Members of Chokidar's watcher which its types leave out (3.6.0 in deno.lock).
+type ChokidarInternals = {
+    // Forgets a name, cancels its pending write, and reports `unlink` unless that write was its `add`.
+    _remove(directory: string, item: string): void;
+    // The configured patterns and the editor backup files which Chokidar skips by itself.
+    _isIgnored(path: string): boolean;
+};
+
 export class PeerStorage extends Peer {
     declare config: PeerStorageConf;
     // The platform's path separator; a field so tests can simulate Windows on any OS.
@@ -32,7 +46,9 @@ export class PeerStorage extends Peer {
     // Self-hosted LiveSync ignores folder events. Deno.watchFs may report only the
     // removed parent, so retain file paths to emulate the missing child events.
     // The children cannot be enumerated from disk after their folder has gone.
+    // With Chokidar, each folder with an event is compared with these paths.
     private knownFiles = new Set<string>();
+    private folderComparison?: ReturnType<typeof setTimeout>;
     private readyDenoWatcher?: Deno.FsWatcher;
     private readyChokidarWatcher?: chokidar.FSWatcher;
 
@@ -440,7 +456,7 @@ export class PeerStorage extends Peer {
         if (!stat.isFile || !isCurrent()) {
             return false;
         }
-        if (!this.config.useChokidar) this.knownFiles.add(path);
+        this.knownFiles.add(path);
         const fileStat = `${stat.mtime?.getTime() ?? 0}-${stat.size}`;
         this.setSetting(key, fileStat);
     }
@@ -618,6 +634,8 @@ export class PeerStorage extends Peer {
         const lP = this.toStoragePath(this.toLocalPath("."));
         this.normalLog(`Scan offline changes: ${this.config.scanOfflineChanges ? "Enabled, now starting..." : "Disabled"}`);
         const access = this.createPathAccess();
+        // Filled again by the inventory below: a file which went while nothing watched is not reported.
+        this.knownFiles.clear();
         const watcher = chokidar.watch(lP,
             {
                 ignoreInitial: access ? true : !this.config.scanOfflineChanges,
@@ -651,9 +669,7 @@ export class PeerStorage extends Peer {
                 Logger(error, LOG_LEVEL_VERBOSE);
             }
         };
-        watcher.on("change", changed);
-        watcher.on("add", changed);
-        watcher.on("unlink", async (path) => {
+        const removed = async (path: string) => {
             if (!isCurrent()) return;
             const ePath = this.toPosixPath(relative(this.toLocalPath("."), path));
             if (this.isIgnored(ePath)) {
@@ -675,23 +691,99 @@ export class PeerStorage extends Peer {
             }
             this.debugLog(`Unlink detected: ${ePath}`);
             if (isCurrent()) await this.dispatchDeleted(path, isCurrent)
-        })
-        if (access) {
+        };
+        watcher.on("change", changed);
+        watcher.on("add", changed);
+        watcher.on("unlink", removed);
+
+        // Chokidar can be handed an event and report nothing. It forgets one which came while
+        // it listed the folder for over a second, and it drops a new file without a word when
+        // the file goes before its write wait has ended, even if this peer wrote that file.
+        // So every event is followed by a comparison of its folder with what this peer knows.
+        const internals = watcher as unknown as ChokidarInternals;
+        const marked = new Set<string>();
+        // No comparison before the inventory below: every file would look new.
+        let comparing = true;
+        const compare = async (folder: string) => {
+            const entries = new Map<string, Deno.DirEntry>();
             try {
-                for await (const path of this.listFiles(lP, "", access)) {
-                    if (this.watcher !== watcher) return;
-                    if (this.config.scanOfflineChanges) {
-                        const relativePath = this.toRelativePath(path);
-                        if (await this.isChangedExact(relativePath, path, access)) await this.dispatch(path, access, isCurrent);
-                    }
-                }
-                if (this.watcher === watcher) this.readyChokidarWatcher = watcher;
-            } catch (error) {
-                if (this.watcher === watcher) this.watcher = undefined;
-                if (this.readyChokidarWatcher === watcher) this.readyChokidarWatcher = undefined;
-                await this.closeChokidarWatcher(watcher);
-                throw error;
+                for await (const entry of Deno.readDir(folder)) entries.set(entry.name, entry);
+            } catch (ex) {
+                // A folder which cannot be read says nothing about its files.
+                Logger(ex, LOG_LEVEL_VERBOSE);
+                return;
             }
+            const prefix = folder.endsWith(SEPARATOR) ? folder : `${folder}${SEPARATOR}`;
+            for (const file of [...this.knownFiles]) {
+                if (!file.startsWith(prefix) || entries.has(file.slice(prefix.length).split(SEPARATOR)[0])) continue;
+                if (!await this.isMissing(file)) continue;
+                if (this.watcher !== watcher) return;
+                internals._remove(dirname(file), basename(file));
+                void removed(file);
+            }
+            const watched = watcher.getWatched();
+            for (const entry of entries.values()) {
+                const path = join(folder, entry.name);
+                if (entry.isDirectory) {
+                    // The events inside a folder which Chokidar has missed as a whole do not arrive.
+                    if (!watched[path] && !internals._isIgnored(path)) marked.add(path);
+                    continue;
+                }
+                if (!entry.isFile || this.knownFiles.has(path) || internals._isIgnored(path)) continue;
+                try {
+                    const { ctime } = await Deno.stat(path);
+                    if (this.watcher !== watcher) return;
+                    if (Date.now() - (ctime?.getTime() ?? 0) < WRITE_SETTLED_MS) marked.add(folder);
+                    else await changed(path);
+                } catch (ex) {
+                    Logger(ex, LOG_LEVEL_VERBOSE);
+                }
+            }
+        };
+        const compareMarked = () => {
+            if (comparing || marked.size === 0 || this.watcher !== watcher) return;
+            comparing = true;
+            this.folderComparison = setTimeout(async () => {
+                const folders = [...marked];
+                marked.clear();
+                for (const folder of folders) {
+                    if (this.watcher === watcher) await compare(folder);
+                }
+                comparing = false;
+                compareMarked();
+            }, FOLDER_COMPARISON_DELAY_MS);
+        };
+        watcher.on("raw", (_event: string, _name: string, details?: { watchedPath?: string }) => {
+            if (this.watcher !== watcher || !details?.watchedPath) return;
+            const path = resolve(details.watchedPath);
+            // Chokidar watches each file as well as its folder.
+            marked.add(this.knownFiles.has(path) ? dirname(path) : path);
+            compareMarked();
+        });
+
+        try {
+            for await (const path of this.listFiles(lP, "", access)) {
+                if (this.watcher !== watcher) return;
+                this.knownFiles.add(path);
+                if (access && this.config.scanOfflineChanges) {
+                    const relativePath = this.toRelativePath(path);
+                    if (await this.isChangedExact(relativePath, path, access)) await this.dispatch(path, access, isCurrent);
+                }
+            }
+            if (this.watcher !== watcher) return;
+            this.readyChokidarWatcher = watcher;
+            comparing = false;
+            compareMarked();
+        } catch (error) {
+            if (!access) {
+                // Legacy mode never needed this inventory: watch on, without comparisons.
+                Logger(error, LOG_LEVEL_NOTICE);
+                return;
+            }
+            if (this.watcher === watcher) this.watcher = undefined;
+            if (this.readyChokidarWatcher === watcher) this.readyChokidarWatcher = undefined;
+            await this.closeChokidarWatcher(watcher);
+            throw error;
         }
     }
     async stop() {
@@ -701,6 +793,7 @@ export class PeerStorage extends Peer {
         this.watcherDeno = undefined;
         this.readyDenoWatcher = undefined;
         this.readyChokidarWatcher = undefined;
+        clearTimeout(this.folderComparison);
         if (watcherDeno) {
             try {
                 watcherDeno.close();
