@@ -111,6 +111,11 @@ export abstract class Peer {
         this.cache.set(key, d);
         return false;
     }
+    // isRepeating() records a text before it is delivered. One which was not delivered is no
+    // repeat when it comes again. The other paths keep theirs: they stop echoes.
+    protected forgetRepeat(path: string, policy?: PathComparisonSettings) {
+        this.cache.set(this.pathIdentityKey(path, policy), "");
+    }
     receiveLog(message: string, level?: LOG_LEVEL) {
         Logger(`[${this.config.name}] <-- ${message}`, level ?? LOG_LEVEL_INFO);
     }

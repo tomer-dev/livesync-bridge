@@ -177,6 +177,12 @@ export class PeerCouchDB extends Peer {
                 }
             }
         }
+        // Whatever replaced the file came from the database or has an event of its own.
+        if (data.isStillOnDisk && !await data.isStillOnDisk()) {
+            this.forgetRepeat(pathSrc);
+            this.normalLog(` Skipped (Changed) ${path} `);
+            return false;
+        }
         const r = await this.man.put(path, saveData, info, type);
         if (r) {
             this.receiveLog(` ${path} saved`);

@@ -360,7 +360,12 @@ export class PeerStorage extends Peer {
                 // supersedes the earlier watcher event's content.
                 data = await this.get(path, access);
                 if (!isCurrent()) return;
-                if (data !== false) await this.writeFileStat(path, undefined, access, isCurrent);
+                // The stat taken before the read, not the path's present one: a file replaced
+                // since then must still count as changed.
+                if (data !== false) {
+                    const stat = { isFile: true, mtime: new Date(data.mtime), size: data.size };
+                    await this.writeFileStat(path, stat, access, isCurrent);
+                }
             } catch (ex) {
                 if (!(ex instanceof Deno.errors.NotFound)) {
                     this.normalLog(`File read failed: ${path}`, LOG_LEVEL_NOTICE);
@@ -372,6 +377,12 @@ export class PeerStorage extends Peer {
             const repeating = await this.isRepeating(path, data, this.pathPolicy(access));
             if (!repeating && isCurrent()) {
                 this.sendLog(`${path} change detected`);
+                const { mtime, size } = data;
+                data.isStillOnDisk = async () => {
+                    const same = await this.holdsRead(path, mtime, size, access);
+                    if (!same) this.forgetRepeat(path, this.pathPolicy(access));
+                    return same;
+                };
                 await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), data);
             }
         });
@@ -449,7 +460,28 @@ export class PeerStorage extends Peer {
         return ret;
     }
 
-    async writeFileStat(pathSrc: string, statSrc?: Deno.FileInfo, access = this.createPathAccess(), isCurrent = () => true) {
+    // Whether the file still has the stat it was read with. In NFC mode this waits for a
+    // received write or deletion of the same path which is under way.
+    private async holdsRead(pathSrc: string, mtime: number, size: number, access?: DenoStoragePathAccess): Promise<boolean> {
+        return await this.storageOperation(pathSrc, access, async () => {
+            try {
+                const stat = await Deno.stat(await this.resolveStoragePath(pathSrc, access));
+                return stat.isFile && (stat.mtime?.getTime() ?? 0) === mtime && stat.size === size;
+            } catch (ex) {
+                if (ex instanceof Deno.errors.NotFound) return false;
+                // A failed look does not show that the file has changed.
+                Logger(ex, LOG_LEVEL_VERBOSE);
+                return true;
+            }
+        });
+    }
+
+    async writeFileStat(
+        pathSrc: string,
+        statSrc?: Pick<Deno.FileInfo, "isFile" | "mtime" | "size">,
+        access = this.createPathAccess(),
+        isCurrent = () => true,
+    ) {
         const key = this.fileStatKey(pathSrc, access);
         const path = await this.resolveStoragePath(pathSrc, access);
         const stat = statSrc ?? await Deno.stat(path);
