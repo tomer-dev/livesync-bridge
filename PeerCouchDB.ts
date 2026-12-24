@@ -43,7 +43,8 @@ export class PeerCouchDB extends Peer {
     private _started = promiseWithResolver<void>();
     private _connected = false;
     private _remoteEmpty = false;
-    // For isOvertaken(). The files whose last send failed.
+    // For isOvertaken() and deliver(), both by pathIdentityKey(). The files whose last send failed
+    // or was given up.
     private failed = new Set<string>();
     // The states of a note which this side has had: the last one saved or delivered, and what it
     // tried to send since then. As `mtime-size`, or "" for a deleted note.
@@ -145,14 +146,16 @@ export class PeerCouchDB extends Peer {
         try {
             const saved = await send;
             if (saved) {
-                this.failed.delete(pathSrc);
-                this.known.set(pathSrc, new Set([state]));
+                const key = this.pathIdentityKey(pathSrc);
+                this.failed.delete(key);
+                this.known.set(key, new Set([state]));
             }
             return saved;
         } catch (ex) {
-            this.failed.add(pathSrc);
+            const key = this.pathIdentityKey(pathSrc);
+            this.failed.add(key);
             // It can have landed all the same.
-            this.known.set(pathSrc, (this.known.get(pathSrc) ?? new Set<string>()).add(state));
+            this.known.set(key, (this.known.get(key) ?? new Set<string>()).add(state));
             throw ex;
         }
     }
@@ -160,8 +163,9 @@ export class PeerCouchDB extends Peer {
     // The place in the database's own change feed tells, so no device's clock counts. An error
     // means that the database could not be asked: the retry has failed again.
     private async isOvertaken(pathSrc: string, path: FilePathWithPrefix): Promise<boolean> {
+        const key = this.pathIdentityKey(pathSrc);
         // An empty remote is not watched: nothing would be delivered instead.
-        if (!this.failed.has(pathSrc) || this._remoteEmpty) return false;
+        if (!this.failed.has(key) || this._remoteEmpty) return false;
         const id = await this.man.path2id(path);
         const { results } = await this.man.liveSyncLocalDB.localDatabase.changes({
             since: this.man.since,
@@ -169,8 +173,8 @@ export class PeerCouchDB extends Peer {
         });
         if (results.length === 0) return false;
         const entry = await this.man.get(path, true);
-        if (this.known.get(pathSrc)?.has(entry ? `${entry.mtime}-${entry.size}` : "")) return false;
-        this.failed.delete(pathSrc);
+        if (this.known.get(key)?.has(entry ? `${entry.mtime}-${entry.size}` : "")) return false;
+        // The file stays in `failed` until the change is delivered: its next text is checked too.
         this.normalLog(` Skipped (Newer in the database) ${path} `);
         return true;
     }
@@ -229,7 +233,7 @@ export class PeerCouchDB extends Peer {
             if (oldDoc && ("data" in oldDoc)) {
                 const d = oldDoc.type == "plain" ? createTextBlob(oldDoc.data) : createBinaryBlob(new Uint8Array(decodeBinary(oldDoc.data)));
                 if (await isDocContentSame(d, saveData)) {
-                    this.failed.delete(pathSrc);
+                    this.failed.delete(this.pathIdentityKey(pathSrc));
                     this.normalLog(` Skipped (Same) ${path} `);
                     return false;
                 }
@@ -479,7 +483,17 @@ export class PeerCouchDB extends Peer {
             );
             return;
         }
-        if (!await this.isRepeating(path, data)) {
+        await this.deliver(path, data, `${data.mtime}-${data.size}`);
+    }
+    async dispatchDeleted(path: string) {
+        await this.deliver(path, false, "");
+    }
+    private async deliver(path: string, data: FileData | false, state: string) {
+        const key = this.pathIdentityKey(path);
+        // The file holds something later which is still to be sent.
+        if (this.failed.has(key) && this.known.get(key)?.has(state)) return;
+        const repeating = await this.isRepeating(path, data);
+        if (!repeating) {
             try {
                 await this.dispatchToHub(this, path, data);
             } catch (error) {
@@ -488,21 +502,10 @@ export class PeerCouchDB extends Peer {
                 throw error;
             }
         }
-        // else {
-        //     this.receiveLog(`${path} dispatch repeating`);
-        // }
-        this.known.set(path, new Set([`${data.mtime}-${data.size}`]));
-    }
-    async dispatchDeleted(path: string) {
-        if (!await this.isRepeating(path, false)) {
-            try {
-                await this.dispatchToHub(this, path, false);
-            } catch (error) {
-                this.cache.clear();
-                throw error;
-            }
-        }
-        this.known.set(path, new Set([""]));
+        const states = this.failed.has(key) ? this.known.get(key) : undefined;
+        this.known.set(key, (states ?? new Set<string>()).add(state));
+        // A repeat has not reached the file.
+        if (!repeating) this.failed.delete(key);
     }
     async stop(): Promise<void> {
         // `man` may not exist yet if stop() races a still-connecting start().
