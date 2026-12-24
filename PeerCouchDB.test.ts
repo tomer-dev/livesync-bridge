@@ -744,6 +744,112 @@ Deno.test("a delivered text whose place in the feed is not acknowledged yet does
     });
 });
 
+Deno.test("a save after a retry was given up waits for the newer text as well", async () => {
+    await withSendFixture(async ({ storage, path, saved, database, arrive, receive, settle }) => {
+        const get = database.get;
+        database.get = () => Promise.reject(new Error("controlled outage"));
+        await Deno.writeTextFile(path, "older, by a program");
+        await storage.dispatch(path);
+        await settle();
+        database.get = get;
+        arrive("newer, by a person");
+        await storage.dispatch(path);
+        await settle();
+        await Deno.writeTextFile(path, "by a program again");
+        await storage.dispatch(path);
+        await settle();
+        // red on assert: saved ; today gives ["by a program again"]
+        assertEquals(JSON.stringify(saved), "[]", "The newer text is still to be delivered");
+        await receive("newer, by a person");
+        assertEquals(await Deno.readTextFile(path), "newer, by a person", "The received text should stand");
+        await Deno.writeTextFile(path, "after it, by a program");
+        arrive("newest, by a person");
+        await storage.dispatch(path);
+        await settle();
+        assertEquals(JSON.stringify(saved), JSON.stringify(["after it, by a program"]), "The delivery should end the check");
+    });
+});
+
+Deno.test("a text delivered under another spelling of the path does not stop a retry", async () => {
+    await withSendFixture(async ({ source, storage, saved, database, arrive }) => {
+        arrive("by a person");
+        await source.dispatch("caf\u00e9.md", { ctime: 1_700_000_000_000, mtime: 1_700_000_002_000, size: 11, data: ["by a person"] });
+        const text = "then by a program";
+        const send = () => storage.dispatchToHub(storage, "cafe\u0301.md", {
+            ctime: 1_700_000_500_000,
+            mtime: 1_700_000_500_000,
+            size: text.length,
+            data: [text],
+            isStillOnDisk: () => Promise.resolve(true),
+        });
+        const save = database.put;
+        database.put = () => Promise.reject(new Error("controlled outage"));
+        let rejected = false;
+        try { await send(); } catch { rejected = true; }
+        assert(rejected, "The first try should fail");
+        database.put = save;
+        await send();
+        // red on assert: saved ; today gives []
+        assertEquals(JSON.stringify(saved), JSON.stringify([text]), "The delivered text is known here already");
+    });
+});
+
+Deno.test("an older save of our own which is delivered late does not replace an unsent text", async () => {
+    await withSendFixture(async ({ source, storage, path, saved, database, settle }) => {
+        await Deno.writeTextFile(path, "first");
+        const mtime = (await Deno.stat(path)).mtime!.getTime();
+        await storage.dispatch(path);
+        await settle();
+        const save = database.put;
+        database.put = () => Promise.reject(new Error("controlled outage"));
+        await Deno.writeTextFile(path, "second text");
+        await storage.dispatch(path);
+        await settle();
+        await source.dispatch("note.md", { ctime: mtime, mtime, size: 5, data: ["first"] });
+        // red on assert: the file's text ; today gives "first"
+        assertEquals(await Deno.readTextFile(path), "second text", "The unsent text should stay");
+        database.put = save;
+        await storage.dispatch(path);
+        await settle();
+        assertEquals(JSON.stringify(saved), JSON.stringify(["first", "second text"]), "The retry should save it");
+    });
+});
+
+Deno.test("a deletion of our own which is delivered late does not remove an unsent file", async () => {
+    await withSendFixture(async ({ source, storage, path, database, settle }) => {
+        await Deno.writeTextFile(path, "a note");
+        await storage.dispatch(path);
+        await settle();
+        await Deno.remove(path);
+        await storage.dispatchDeleted(path);
+        database.put = () => Promise.reject(new Error("controlled outage"));
+        await Deno.writeTextFile(path, "back again");
+        await storage.dispatch(path);
+        await settle();
+        await source.dispatchDeleted("note.md");
+        const found = await Deno.stat(path).then(() => true, () => false);
+        // red on assert: found ; today gives false
+        assertEquals(found, true, "The unsent file should stay");
+    });
+});
+
+Deno.test("a new text is delivered over a file whose send failed", async () => {
+    await withSendFixture(async ({ storage, path, saved, database, receive, settle }) => {
+        const save = database.put;
+        database.put = () => Promise.reject(new Error("controlled outage"));
+        await Deno.writeTextFile(path, "older, by a program");
+        await storage.dispatch(path);
+        await settle();
+        await receive("newer, by a person");
+        // pin: green today
+        assertEquals(await Deno.readTextFile(path), "newer, by a person", "The new text should come in");
+        database.put = save;
+        await storage.dispatch(path);
+        await settle();
+        assertEquals(JSON.stringify(saved), "[]", "The older text should not be sent any more");
+    });
+});
+
 Deno.test("a first send does not ask for changes which are still to be delivered", async () => {
     await withSendFixture(async ({ storage, path, saved, arrive, settle }) => {
         arrive("by a person");
