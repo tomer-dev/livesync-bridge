@@ -243,6 +243,8 @@ type SendFixture = {
     saved: (string | false)[];
     // Puts a text into the database the way another device does, and delivers it.
     receive: (text: string) => Promise<void>;
+    // The same, but the watch has still to deliver it.
+    arrive: (text: string) => void;
     // Starts sending the file and returns while the send waits for the database.
     holdSend: () => Promise<void>;
     // Lets the held send go on and waits until it is done. What follows it is still 250 ms away.
@@ -252,8 +254,10 @@ type SendFixture = {
     // The stand-in for the database, so that a test can make a call fail.
     database: {
         get: () => Promise<unknown>;
-        put: (path: string, blob: Blob, info: { mtime: number }) => Promise<boolean>;
+        put: (path: string, blob: Blob, info: { mtime: number; size: number }) => Promise<boolean>;
         delete: () => Promise<boolean>;
+        // The change feed after the last delivered position.
+        liveSyncLocalDB: { localDatabase: { changes: () => Promise<{ results: unknown[] }> } };
     };
 };
 
@@ -293,7 +297,9 @@ async function withSendFixture(check: (fixture: SendFixture) => Promise<void>) {
     const reached = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     let hold = false;
-    let stored: { type: "plain"; data: string[]; mtime: number } | false = false;
+    let stored: { type: "plain"; data: string[]; mtime: number; size: number } | false = false;
+    // Whether the feed holds a change which was not delivered yet. A save of our own is one too.
+    let undelivered = false;
     const internals = source as unknown as { man: unknown; _started: { resolve(): void } };
     const database = {
         get: async (): Promise<unknown> => {
@@ -306,17 +312,30 @@ async function withSendFixture(check: (fixture: SendFixture) => Promise<void>) {
             return found;
         },
         getByMeta: (entry: unknown) => Promise.resolve(entry),
-        put: async (_path: string, blob: Blob, info: { mtime: number }) => {
+        put: async (_path: string, blob: Blob, info: { mtime: number; size: number }) => {
             const text = await blob.text();
-            stored = { type: "plain", data: [text], mtime: info.mtime };
+            stored = { type: "plain", data: [text], mtime: info.mtime, size: info.size };
+            undelivered = true;
             saved.push(text);
             return true;
         },
         delete: () => {
             stored = false;
+            undelivered = true;
             saved.push(false);
             return Promise.resolve(true);
         },
+        since: "",
+        path2id: (path: string) => Promise.resolve(path),
+        liveSyncLocalDB: {
+            localDatabase: {
+                changes: (): Promise<{ results: unknown[] }> => Promise.resolve({ results: undelivered ? [{ id: "note.md" }] : [] }),
+            },
+        },
+    };
+    const arrive = (text: string) => {
+        stored = { type: "plain", data: [text], mtime: 1_700_000_002_000, size: text.length };
+        undelivered = true;
     };
     internals.man = database;
     internals._started.resolve();
@@ -327,10 +346,12 @@ async function withSendFixture(check: (fixture: SendFixture) => Promise<void>) {
             path,
             saved,
             database,
+            arrive,
             receive: async (text) => {
                 const data: FileData = { ctime: 1_700_000_000_000, mtime: 1_700_000_002_000, size: text.length, data: [text] };
-                stored = { type: "plain", data: [text], mtime: data.mtime };
+                arrive(text);
                 await source.dispatch("note.md", data);
+                undelivered = false;
             },
             holdSend: async () => {
                 hold = true;
@@ -625,6 +646,97 @@ for (const [found, expected] of [[true, 2], [false, 1]] as const) {
         });
     });
 }
+
+Deno.test("a retry does not save a file over a newer text which is still to be delivered", async () => {
+    await withSendFixture(async ({ storage, path, saved, database, arrive, receive, settle }) => {
+        const get = database.get;
+        database.get = () => Promise.reject(new Error("controlled outage"));
+        await Deno.writeTextFile(path, "older, by a program");
+        await storage.dispatch(path);
+        await settle();
+        database.get = get;
+        arrive("newer, by a person");
+        await storage.dispatch(path);
+        await settle();
+        // red on assert: saved ; today gives ["older, by a program"]
+        assertEquals(JSON.stringify(saved), "[]", "The retry should be given up");
+        assertEquals(await storage.isChanged("note.md"), false, "The file should no longer count as unsent");
+        await receive("newer, by a person");
+        assertEquals(await Deno.readTextFile(path), "newer, by a person", "The received text should stand");
+    });
+});
+
+Deno.test("a retry does not delete a note with a newer text which is still to be delivered", async () => {
+    await withSendFixture(async ({ storage, path, saved, database, arrive, receive, settle }) => {
+        await Deno.writeTextFile(path, "a note");
+        await storage.dispatch(path);
+        await settle();
+        const remove = database.delete;
+        database.delete = () => Promise.reject(new Error("controlled outage"));
+        await Deno.remove(path);
+        await storage.dispatchDeleted(path);
+        database.delete = remove;
+        arrive("newer, by a person");
+        await storage.dispatchDeleted(path);
+        // red on assert: saved ; today gives ["a note",false]
+        assertEquals(JSON.stringify(saved), JSON.stringify(["a note"]), "The retry should be given up");
+        await receive("newer, by a person");
+        assertEquals(await Deno.readTextFile(path), "newer, by a person", "The received text should stand");
+    });
+});
+
+Deno.test("a retry which cannot ask the database has failed again and waits", async () => {
+    await withSendFixture(async ({ storage, path, saved, database, settle }) => {
+        const save = database.put;
+        database.put = () => Promise.reject(new Error("controlled outage"));
+        await Deno.writeTextFile(path, "a note");
+        await storage.dispatch(path);
+        await settle();
+        database.put = save;
+        const feed = database.liveSyncLocalDB.localDatabase;
+        const changes = feed.changes;
+        feed.changes = () => Promise.reject(new Error("controlled outage"));
+        await storage.dispatch(path);
+        await settle();
+        // red on assert: saved ; today gives ["a note"]
+        assertEquals(JSON.stringify(saved), "[]", "Nothing should be saved without an answer");
+        assertEquals(await storage.isChanged("note.md"), true, "The file should still count as unsent");
+        feed.changes = changes;
+        await storage.dispatch(path);
+        await settle();
+        assertEquals(JSON.stringify(saved), JSON.stringify(["a note"]), "The next retry should save the file");
+    });
+});
+
+Deno.test("a save which landed although it failed does not hold back a later text", async () => {
+    await withSendFixture(async ({ storage, path, saved, database, settle }) => {
+        const save = database.put;
+        database.put = async (...args) => {
+            await save(...args);
+            throw new Error("controlled lost answer");
+        };
+        await Deno.writeTextFile(path, "first");
+        await storage.dispatch(path);
+        await settle();
+        database.put = save;
+        await Deno.writeTextFile(path, "second text");
+        await storage.dispatch(path);
+        await settle();
+        // pin: green today
+        assertEquals(JSON.stringify(saved), JSON.stringify(["first", "second text"]), "Only another device's change should stop a retry");
+    });
+});
+
+Deno.test("a first send does not ask for changes which are still to be delivered", async () => {
+    await withSendFixture(async ({ storage, path, saved, arrive, settle }) => {
+        arrive("by a person");
+        await Deno.writeTextFile(path, "by a program");
+        await storage.dispatch(path);
+        await settle();
+        // pin: green today
+        assertEquals(JSON.stringify(saved), JSON.stringify(["by a program"]), "A first send stays as it is");
+    });
+});
 
 Deno.test("advanceSince retains the reconnect position when saving fails", () => {
     const peer = makeSinceSource();
