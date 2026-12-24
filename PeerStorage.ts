@@ -710,7 +710,11 @@ export class PeerStorage extends Peer {
             if (!isCurrent()) return;
             const ePath = this.toRelativePath(path);
             if (this.isIgnored(ePath)) return;
-            if (await this.isChanged(ePath, access) && isCurrent()) await this.dispatch(path, access, isCurrent);
+            const isNews = await this.isChanged(ePath, access);
+            if (!isCurrent()) return;
+            if (isNews) await this.dispatch(path, access, isCurrent);
+            // Sent or received before, so its removal will have to be sent.
+            else this.knownFiles.add(path);
         };
         const changed = async (path: string) => {
             try {
@@ -800,9 +804,11 @@ export class PeerStorage extends Peer {
                 }
                 if (!entry.isFile || this.knownFiles.has(path) || internals._isIgnored(path)) continue;
                 try {
-                    const { ctime } = await Deno.stat(path);
+                    // Not the ctime: Deno does not give it to the millisecond. A time in the
+                    // future is no sign of a write either, and must not hold the file back.
+                    const { mtime } = await Deno.stat(path);
                     if (this.watcher !== watcher) return;
-                    if (Date.now() - (ctime?.getTime() ?? 0) < WRITE_SETTLED_MS) marked.add(folder);
+                    if (Math.abs(Date.now() - (mtime?.getTime() ?? 0)) < WRITE_SETTLED_MS) marked.add(folder);
                     else await inspect(path);
                 } catch (ex) {
                     if (!(ex instanceof Deno.errors.NotFound)) failure = ex;
@@ -846,9 +852,12 @@ export class PeerStorage extends Peer {
                 retryDelay = Math.min(retryDelay * 2, LONGEST_RETRY_DELAY_MS);
             }
         };
-        watcher.on("raw", (_event: string, _name: string, details?: { watchedPath?: string }) => {
+        // Files which came, went or were replaced while the inventory below runs.
+        let duringInventory: Set<string> | undefined = new Set();
+        watcher.on("raw", (event: string, name: string | undefined, details?: { watchedPath?: string }) => {
             if (this.watcher !== watcher || !details?.watchedPath) return;
             const path = resolve(details.watchedPath);
+            if (event === "rename" && name) duringInventory?.add(join(path, name));
             // Chokidar watches each file as well as its folder.
             marked.add(this.knownFiles.has(path) ? dirname(path) : path);
             compareMarked();
@@ -857,7 +866,8 @@ export class PeerStorage extends Peer {
         try {
             for await (const path of this.listFiles(lP, "", access)) {
                 // What came or changed since the start was not there before. Its event may be
-                // lost, so it stays unknown and the comparison sends it.
+                // lost, so it stays unknown and the comparison sends it. The ctime can be cut to
+                // whole seconds, which hides what came in the second of the start: see below.
                 const arrived = await Deno.stat(path).then(
                     ({ ctime }) => (ctime?.getTime() ?? 0) > startedAt,
                     () => false,
@@ -873,6 +883,14 @@ export class PeerStorage extends Peer {
                     if (await this.isChangedExact(relativePath, path, access)) await this.dispatch(path, access, isCurrent);
                 }
             }
+            // The same for what an event has named. A file which has gone stays known, so that
+            // the comparison sends its removal.
+            for (const path of duringInventory) {
+                if (!this.knownFiles.has(path) || await this.isMissing(path)) continue;
+                if (this.watcher !== watcher) return;
+                this.knownFiles.delete(path);
+            }
+            duringInventory = undefined;
             if (this.watcher !== watcher) return;
             this.readyChokidarWatcher = watcher;
             comparing = false;

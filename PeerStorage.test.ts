@@ -2066,6 +2066,39 @@ for (const version of [0, 1] as const) {
     });
 }
 
+Deno.test("PeerStorage still knows a file which it received during the listing at the start", async () => {
+    await withComparisonFixture(async ({ peer, baseDir, watchers, sent }) => {
+        const inbox = join(baseDir, "inbox");
+        await peer.stop();
+        const starting = peer.start();
+        const raw = () => watchers[1].emit("raw", "rename", "received.md", { watchedPath: inbox });
+        assertEquals(await peer.put("inbox/received.md", textFileData("received")), true, "The file should be written");
+        raw();
+        await starting;
+        await sleep(ONE_COMPARISON_MS);
+        // pin: green today
+        assertEquals(sent(), "", "A received file should not be sent");
+        await Deno.remove(join(inbox, "received.md"));
+        raw();
+        await sleep(ONE_COMPARISON_MS);
+        // pin: green today
+        assertEquals(sent(), "inbox/received.md deleted", "Its removal should be sent");
+    });
+});
+
+Deno.test("PeerStorage comparison does not wait for a file whose time is in the future", async () => {
+    await withComparisonFixture(async ({ baseDir, raw, sent }) => {
+        const path = join(baseDir, "inbox", "future.md");
+        const time = new Date(Date.now() + 3_600_000);
+        await Deno.writeTextFile(path, "future");
+        await Deno.utime(path, time, time);
+        raw("inbox");
+        await sleep(ONE_COMPARISON_MS);
+        // pin: green today
+        assertEquals(sent(), "inbox/future.md sent", "The file should be sent");
+    });
+});
+
 Deno.test("PeerStorage looks at a file again after its send was dropped", async () => {
     await withComparisonFixture(async ({ peer, baseDir, raw }) => {
         const path = join(baseDir, "inbox", "c.md");
