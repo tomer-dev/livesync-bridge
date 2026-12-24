@@ -27,7 +27,8 @@ const IGNORE_MATCH_OPTIONS = { dot: true } as const;
 // Chokidar holds an event which comes while it lists the folder, and drops it after
 // this time. What it reports itself, it has normally reported by then.
 const FOLDER_COMPARISON_DELAY_MS = 1000;
-// A folder whose comparison failed is compared again after 1 s, 2 s, 4 s and so on up to this.
+// A folder whose comparison failed, or a file whose send failed, is tried again after 1 s,
+// 2 s, 4 s and so on up to this.
 const LONGEST_RETRY_DELAY_MS = 60_000;
 // How long a file must have been left alone before it is sent.
 const WRITE_SETTLED_MS = 500;
@@ -105,6 +106,10 @@ export class PeerStorage extends Peer {
     private folderComparison?: ReturnType<typeof setTimeout>;
     // Set while Chokidar watches.
     private compareAllFolders?: () => void;
+    private retryUnsent?: () => void;
+    // Files whose last send, or the send of whose deletion, has failed. With Chokidar they are
+    // tried again by the timer of the comparisons, otherwise at their next event.
+    private unsent = new Set<string>();
     private readyDenoWatcher?: Deno.FsWatcher;
     private readyChokidarWatcher?: chokidar.FSWatcher;
 
@@ -409,6 +414,8 @@ export class PeerStorage extends Peer {
 
         scheduleOnceIfDuplicated(pathSrc, async () => {
             let data: FileData | false;
+            let key: string;
+            let recorded: string | null;
             try {
                 await delay(250);
                 if (!isCurrent()) return;
@@ -416,12 +423,9 @@ export class PeerStorage extends Peer {
                 // supersedes the earlier watcher event's content.
                 data = await this.get(path, access);
                 if (!isCurrent()) return;
-                // The stat taken before the read, not the path's present one: a file replaced
-                // since then must still count as changed.
-                if (data !== false) {
-                    const stat = { isFile: true, mtime: new Date(data.mtime), size: data.size };
-                    await this.writeFileStat(path, stat, access, isCurrent);
-                }
+                key = this.fileStatKey(path, access);
+                recorded = this.getSetting(key);
+                if (data !== false) this.knownFiles.add(await this.resolveStoragePath(path, access));
             } catch (ex) {
                 if (!(ex instanceof Deno.errors.NotFound)) {
                     this.normalLog(`File read failed: ${path}`, LOG_LEVEL_NOTICE);
@@ -429,29 +433,54 @@ export class PeerStorage extends Peer {
                 }
                 return;
             }
-            if (data === false) return;
-            const repeating = await this.isRepeating(path, data, this.pathPolicy(access));
-            if (!repeating && isCurrent()) {
+            if (data === false) {
+                this.unsent.delete(pathSrc);
+                return;
+            }
+            const read = data;
+            const { mtime, size } = read;
+            const policy = this.pathPolicy(access);
+            if (!await this.isRepeating(path, read, policy)) {
+                if (!isCurrent()) {
+                    await this.forgetRepeat(path, read, policy);
+                    return;
+                }
                 this.sendLog(`${path} change detected`);
-                const read = data;
-                const { mtime, size } = read;
+                let dropped = false;
                 read.isStillOnDisk = async () => {
                     if (await this.holdsRead(path, mtime, size, access)) return true;
-                    await this.forgetRepeat(path, read, this.pathPolicy(access));
-                    const key = this.fileStatKey(path, access);
-                    // A received write may have put its own stat there since the read.
-                    if (this.getSetting(key) === `${mtime}-${size}`) this.setSetting(key, "");
+                    dropped = true;
+                    await this.forgetRepeat(path, read, policy);
                     // Not awaited: the look waits for this send to end.
                     void this.lookAgain(pathSrc, access, isCurrent);
                     return false;
                 };
-                await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), read);
+                try {
+                    await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), read);
+                } catch (ex) {
+                    await this.forgetRepeat(path, read, policy);
+                    this.sendFailed(pathSrc, path, ex);
+                    return;
+                }
+                if (dropped) return;
             }
+            // Only now: after a failure or a stop, the next start has to find the file unsent.
+            // The stat is that of the read, so a file replaced since then still counts as
+            // changed. A received write may have put its own there meanwhile, which stays.
+            if (this.getSetting(key) === recorded) this.setSetting(key, `${mtime}-${size}`);
+            this.unsent.delete(pathSrc);
         });
         return Promise.resolve();
     }
 
-    // After a dropped send. What replaced or removed the file may have no event of its own.
+    private sendFailed(pathSrc: string, path: string, error: unknown) {
+        this.normalLog(`Send failed: ${path}`, LOG_LEVEL_NOTICE);
+        Logger(error, LOG_LEVEL_VERBOSE);
+        this.unsent.add(pathSrc);
+        this.retryUnsent?.();
+    }
+
+    // After a dropped or failed send. What replaced or removed the file may have no event of its own.
     private async lookAgain(pathSrc: string, access: DenoStoragePathAccess | undefined, isCurrent: () => boolean) {
         if (await this.isMissing(pathSrc)) await this.dispatchDeleted(pathSrc, isCurrent);
         else await this.dispatch(pathSrc, access, isCurrent);
@@ -478,7 +507,10 @@ export class PeerStorage extends Peer {
                         const actualPath = access.absolute(existing);
                         this.knownFiles.delete(resolve(pathSrc));
                         this.knownFiles.add(actualPath);
-                        if (actualPath !== resolve(pathSrc)) await this.dispatch(actualPath, access, isCurrent);
+                        if (actualPath !== resolve(pathSrc)) {
+                            this.unsent.delete(pathSrc);
+                            await this.dispatch(actualPath, access, isCurrent);
+                        }
                         return;
                     }
                 } catch (error) {
@@ -487,16 +519,38 @@ export class PeerStorage extends Peer {
                     return;
                 }
             }
-            const repeating = await this.isRepeating(path, false, this.pathPolicy(access));
-            if (!repeating && isCurrent()) {
+            const policy = this.pathPolicy(access);
+            if (!await this.isRepeating(path, false, policy)) {
+                if (!isCurrent()) {
+                    await this.forgetRepeat(path, false, policy);
+                    return;
+                }
                 // Before the send: the file can come back, with its old time and size, during it.
                 this.setSetting(this.fileStatKey(path, access), "");
+                this.sendLog(`${path} delete detected`);
+                let dropped = false;
+                const isStillGone = async () => {
+                    if (await this.isStillGone(path, access)) return true;
+                    dropped = true;
+                    await this.forgetRepeat(path, false, policy);
+                    // Not awaited: the look waits for this send to end.
+                    void this.lookAgain(pathSrc, access, isCurrent);
+                    return false;
+                };
+                try {
+                    await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), false, isStillGone);
+                } catch (ex) {
+                    await this.forgetRepeat(path, false, policy);
+                    this.sendFailed(pathSrc, path, ex);
+                    return;
+                }
+                if (dropped) return;
                 // It can be half of a move, whose other half had no event. A mover puts the new
                 // name in place no later than it takes the old one away, so the file is there now.
+                // Not at a failed send: each retry would then start the next pass itself.
                 this.compareAllFolders?.();
-                this.sendLog(`${path} delete detected`);
-                await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), false);
             }
+            this.unsent.delete(pathSrc);
             this.knownFiles.delete(resolve(pathSrc));
         });
 
@@ -543,6 +597,21 @@ export class PeerStorage extends Peer {
             } catch (ex) {
                 // A failed look cannot vouch for the text either: it is read again.
                 if (!(ex instanceof Deno.errors.NotFound)) Logger(ex, LOG_LEVEL_VERBOSE);
+                return false;
+            }
+        });
+    }
+
+    // Whether there is no file at the path. Waits like holdsRead().
+    private async isStillGone(pathSrc: string, access?: DenoStoragePathAccess): Promise<boolean> {
+        return await this.storageOperation(pathSrc, access, async () => {
+            try {
+                await Deno.stat(await this.resolveStoragePath(pathSrc, access));
+                return false;
+            } catch (ex) {
+                if (ex instanceof Deno.errors.NotFound) return true;
+                // A failed look does not establish that the file is gone: it is looked at again.
+                Logger(ex, LOG_LEVEL_VERBOSE);
                 return false;
             }
         });
@@ -871,17 +940,22 @@ export class PeerStorage extends Peer {
             }
             if (failure) throw failure;
         };
-        // Folders whose comparison failed. With no event to go with, they wait longer each time.
+        // Folders whose comparison failed. With no event to go with, they and the unsent files
+        // wait longer each time.
         const failed = new Set<string>();
         let retryDelay = FOLDER_COMPARISON_DELAY_MS;
+        let retrying = false;
         const compareAll = async () => {
             comparing = true;
+            retrying = false;
             const folders = new Set([...marked, ...failed]);
             marked.clear();
             failed.clear();
             // Once a pass: Chokidar builds and sorts the whole list at every call.
             let watched: Record<string, string[]> | undefined;
             try {
+                // Not awaited: a slow database does not hold up the comparisons.
+                for (const path of this.unsent) void this.lookAgain(path, access, isCurrent);
                 for (const folder of folders) {
                     if (this.watcher !== watcher) return;
                     try {
@@ -893,7 +967,7 @@ export class PeerStorage extends Peer {
                     }
                 }
             } finally {
-                if (failed.size === 0) retryDelay = FOLDER_COMPARISON_DELAY_MS;
+                if (failed.size === 0 && this.unsent.size === 0) retryDelay = FOLDER_COMPARISON_DELAY_MS;
                 comparing = false;
                 compareMarked();
             }
@@ -905,11 +979,13 @@ export class PeerStorage extends Peer {
                 // An event does not wait for a retry; the retry goes with it.
                 clearTimeout(this.folderComparison);
                 this.folderComparison = setTimeout(compareAll, FOLDER_COMPARISON_DELAY_MS);
-            } else if (failed.size > 0) {
+            } else if (!retrying && (failed.size > 0 || this.unsent.size > 0)) {
+                retrying = true;
                 this.folderComparison = setTimeout(compareAll, retryDelay);
                 retryDelay = Math.min(retryDelay * 2, LONGEST_RETRY_DELAY_MS);
             }
         };
+        this.retryUnsent = compareMarked;
         this.compareAllFolders = () => {
             if (this.watcher !== watcher) return;
             for (const folder of Object.keys(watcher.getWatched())) {

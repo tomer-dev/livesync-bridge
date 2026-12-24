@@ -7,7 +7,13 @@ import { computeHash } from "./util.ts";
 import { getStoragePathComparisonKey, parseFilePath, type PathComparisonSettings } from "@vrtmrz/livesync-commonlib/storage";
 import { getPeerPathNormalizationVersion } from "./pathIdentity.ts";
 
-export type DispatchFun = (source: Peer, path: string, data: FileData | false) => Promise<void>;
+/** `isStillGone` comes with the deletion of a file: looks whether the file is still absent. */
+export type DispatchFun = (
+    source: Peer,
+    path: string,
+    data: FileData | false,
+    isStillGone?: () => Promise<boolean>,
+) => Promise<void>;
 
 export interface PeerHealth {
     name: string;
@@ -87,7 +93,7 @@ export abstract class Peer {
         // this.debugLog(`**TOLOCAL: ${pathSrc} => ${path}`);
         return path;
     }
-    abstract delete(path: string): Promise<boolean>;
+    abstract delete(path: string, isStillGone?: () => Promise<boolean>): Promise<boolean>;
     abstract put(path: string, data: FileData): Promise<boolean>;
     abstract get(path: FilePathWithPrefix): Promise<false | FileData>;
     abstract start(): Promise<void>;
@@ -101,9 +107,12 @@ export abstract class Peer {
         if (snapshot.pathNormalizationVersion === 0) return path;
         return getStoragePathComparisonKey(parseFilePath(path), snapshot);
     }
+    private repeatHash(data: FileData | false) {
+        return computeHash(data === false ? ["\u0001Deleted"] : data.data);
+    }
     async isRepeating(path: string, data: FileData | false, policy?: PathComparisonSettings) {
         const key = this.pathIdentityKey(path, policy);
-        const d = await computeHash(data === false ? ["\u0001Deleted"] : data.data);
+        const d = await this.repeatHash(data);
 
         if (this.cache.has(key) && this.cache.get(key) == d) {
             return true;
@@ -113,9 +122,9 @@ export abstract class Peer {
     }
     // isRepeating() records a text before it is delivered. One which was not delivered is no
     // repeat when it comes again. A newer text recorded since then stays: it stops an echo.
-    protected async forgetRepeat(path: string, data: FileData, policy?: PathComparisonSettings) {
+    protected async forgetRepeat(path: string, data: FileData | false, policy?: PathComparisonSettings) {
         const key = this.pathIdentityKey(path, policy);
-        const d = await computeHash(data.data);
+        const d = await this.repeatHash(data);
         if (this.cache.get(key) === d) this.cache.set(key, "");
     }
     receiveLog(message: string, level?: LOG_LEVEL) {

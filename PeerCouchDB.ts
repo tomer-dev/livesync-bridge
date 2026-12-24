@@ -136,11 +136,17 @@ export class PeerCouchDB extends Peer {
         await this._started.promise;
         return await this._canAccessPath(resolved) ? resolved : false;
     }
-    async delete(pathSrc: string): Promise<boolean> {
+    async delete(pathSrc: string, isStillGone?: () => Promise<boolean>): Promise<boolean> {
         const resolved = await this._prepareOutgoingPath(pathSrc);
         if (!resolved) return false;
         const path = resolved.databasePath;
         if (await this.isRepeating(pathSrc, false)) {
+            return false;
+        }
+        // The source looks at the file again after this, and sends what is there then.
+        if (isStillGone && !await isStillGone()) {
+            await this.forgetRepeat(pathSrc, false);
+            this.normalLog(` Skipped (Changed) ${path} `);
             return false;
         }
         const r = await this.man.delete(path);
@@ -148,6 +154,8 @@ export class PeerCouchDB extends Peer {
             this.receiveLog(` ${path} deleted`);
         } else {
             this.receiveLog(` ${path} delete failed`, LOG_LEVEL_NOTICE);
+            // A document which is not there cannot be deleted either, and that is no failure.
+            if (isStillGone && await this.man.get(path as FilePathWithPrefix, true)) throw new Error(`Not deleted: ${path}`);
         }
         return r;
     }
@@ -188,6 +196,8 @@ export class PeerCouchDB extends Peer {
             this.receiveLog(` ${path} saved`);
         } else {
             this.receiveLog(` ${path} ignored`);
+            // The hub does not pass `false` on, and a file must not count as sent.
+            if (data.isStillOnDisk) throw new Error(`Not saved: ${path}`);
         }
         return r;
     }
