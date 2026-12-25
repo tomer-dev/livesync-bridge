@@ -59,4 +59,6 @@ export type FileData = {
     size: number;
     data: string[] | Uint8Array<ArrayBuffer>;
     deleted?: boolean;
+    /** Set on data read from a file: looks whether the file still holds it. */
+    isStillOnDisk?: () => Promise<boolean>;
 }

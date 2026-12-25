@@ -1,7 +1,7 @@
 import { PeerStorageConf, FileData } from "./types.ts";
 import { delay, getDocData } from "@vrtmrz/livesync-commonlib/compat/common/utils";
 import { isPlainText } from "@vrtmrz/livesync-commonlib/compat/string_and_binary/path";
-import { parse, format, relative, dirname, resolve, SEPARATOR, isAbsolute } from "@std/path";
+import { parse, format, relative, basename, dirname, join, resolve, SEPARATOR, isAbsolute } from "@std/path";
 import { format as posixFormat, parse as posixParse } from "@std/path/posix";
 import { scheduleOnceIfDuplicated, withLock } from "octagonal-wheels/concurrency/lock";
 import { DispatchFun, Peer, PeerHealth } from "./Peer.ts";
@@ -24,6 +24,75 @@ import {
 // ignoring at all are usually dot-directories, such as `.git`.
 const IGNORE_MATCH_OPTIONS = { dot: true } as const;
 
+// Chokidar holds an event which comes while it lists the folder, and drops it after
+// this time. What it reports itself, it has normally reported by then.
+const FOLDER_COMPARISON_DELAY_MS = 1000;
+// A folder whose comparison failed, or a file whose send failed, is tried again after 1 s,
+// 2 s, 4 s and so on up to this.
+const LONGEST_RETRY_DELAY_MS = 60_000;
+// How long a file must have been left alone before it is sent.
+const WRITE_SETTLED_MS = 500;
+
+// Members of Chokidar's watcher which its types leave out (3.6.0 in deno.lock).
+type ChokidarInternals = {
+    // Forgets a name, cancels its pending write, and reports `unlink` unless that write was its `add`.
+    _remove(directory: string, item: string): void;
+    // The configured patterns and the editor backup files which Chokidar skips by itself.
+    _isIgnored(path: string): boolean;
+};
+
+// The paths of files, with an index of what is known under each folder. A folder has an
+// entry as long as there is a known file somewhere below it.
+class KnownFiles {
+    private files = new Set<string>();
+    private children = new Map<string, Set<string>>();
+
+    has(path: string) {
+        return this.files.has(path);
+    }
+    add(path: string) {
+        if (this.files.has(path)) return;
+        this.files.add(path);
+        let child = path;
+        for (let folder = dirname(child); folder !== child; folder = dirname(child)) {
+            const siblings = this.children.get(folder);
+            if (siblings) {
+                siblings.add(child);
+                return;
+            }
+            this.children.set(folder, new Set([child]));
+            child = folder;
+        }
+    }
+    delete(path: string) {
+        if (!this.files.delete(path)) return;
+        // A path can be known as a file and as a folder when one has replaced the other.
+        let child = path;
+        while (!this.files.has(child) && !this.children.has(child)) {
+            const folder = dirname(child);
+            const siblings = this.children.get(folder);
+            if (!siblings) return;
+            siblings.delete(child);
+            if (siblings.size > 0) return;
+            this.children.delete(folder);
+            child = folder;
+        }
+    }
+    clear() {
+        this.files.clear();
+        this.children.clear();
+    }
+    // The known files and the folders with known files directly under a folder.
+    under(folder: string): Iterable<string> {
+        return this.children.get(folder) ?? [];
+    }
+    // The path itself if it is a known file, and every known file below it.
+    *filesAt(path: string): Generator<string> {
+        if (this.files.has(path)) yield path;
+        for (const child of this.under(path)) yield* this.filesAt(child);
+    }
+}
+
 export class PeerStorage extends Peer {
     declare config: PeerStorageConf;
     // The platform's path separator; a field so tests can simulate Windows on any OS.
@@ -32,7 +101,15 @@ export class PeerStorage extends Peer {
     // Self-hosted LiveSync ignores folder events. Deno.watchFs may report only the
     // removed parent, so retain file paths to emulate the missing child events.
     // The children cannot be enumerated from disk after their folder has gone.
-    private knownFiles = new Set<string>();
+    // With Chokidar, each folder with an event is compared with these paths.
+    private knownFiles = new KnownFiles();
+    private folderComparison?: ReturnType<typeof setTimeout>;
+    // Set while Chokidar watches.
+    private compareAllFolders?: () => void;
+    private retryUnsent?: () => void;
+    // Files whose last send, or the send of whose deletion, has failed. With Chokidar they are
+    // tried again by the timer of the comparisons, otherwise at their next event.
+    private unsent = new Set<string>();
     private readyDenoWatcher?: Deno.FsWatcher;
     private readyChokidarWatcher?: chokidar.FSWatcher;
 
@@ -337,6 +414,8 @@ export class PeerStorage extends Peer {
 
         scheduleOnceIfDuplicated(pathSrc, async () => {
             let data: FileData | false;
+            let key: string;
+            let recorded: string | null;
             try {
                 await delay(250);
                 if (!isCurrent()) return;
@@ -344,7 +423,9 @@ export class PeerStorage extends Peer {
                 // supersedes the earlier watcher event's content.
                 data = await this.get(path, access);
                 if (!isCurrent()) return;
-                if (data !== false) await this.writeFileStat(path, undefined, access, isCurrent);
+                key = this.fileStatKey(path, access);
+                recorded = this.getSetting(key);
+                if (data !== false) this.knownFiles.add(await this.resolveStoragePath(path, access));
             } catch (ex) {
                 if (!(ex instanceof Deno.errors.NotFound)) {
                     this.normalLog(`File read failed: ${path}`, LOG_LEVEL_NOTICE);
@@ -352,14 +433,57 @@ export class PeerStorage extends Peer {
                 }
                 return;
             }
-            if (data === false) return;
-            const repeating = await this.isRepeating(path, data, this.pathPolicy(access));
-            if (!repeating && isCurrent()) {
-                this.sendLog(`${path} change detected`);
-                await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), data);
+            if (data === false) {
+                this.unsent.delete(pathSrc);
+                return;
             }
+            const read = data;
+            const { mtime, size } = read;
+            const policy = this.pathPolicy(access);
+            if (!await this.isRepeating(path, read, policy)) {
+                if (!isCurrent()) {
+                    await this.forgetRepeat(path, read, policy);
+                    return;
+                }
+                this.sendLog(`${path} change detected`);
+                let dropped = false;
+                read.isStillOnDisk = async () => {
+                    if (await this.holdsRead(path, mtime, size, access)) return true;
+                    dropped = true;
+                    await this.forgetRepeat(path, read, policy);
+                    // Not awaited: the look waits for this send to end.
+                    void this.lookAgain(pathSrc, access, isCurrent);
+                    return false;
+                };
+                try {
+                    await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), read);
+                } catch (ex) {
+                    await this.forgetRepeat(path, read, policy);
+                    this.sendFailed(pathSrc, path, ex);
+                    return;
+                }
+                if (dropped) return;
+            }
+            // Only now: after a failure or a stop, the next start has to find the file unsent.
+            // The stat is that of the read, so a file replaced since then still counts as
+            // changed. A received write may have put its own there meanwhile, which stays.
+            if (this.getSetting(key) === recorded) this.setSetting(key, `${mtime}-${size}`);
+            this.unsent.delete(pathSrc);
         });
         return Promise.resolve();
+    }
+
+    private sendFailed(pathSrc: string, path: string, error: unknown) {
+        this.normalLog(`Send failed: ${path}`, LOG_LEVEL_NOTICE);
+        Logger(error, LOG_LEVEL_VERBOSE);
+        this.unsent.add(pathSrc);
+        this.retryUnsent?.();
+    }
+
+    // After a dropped or failed send. What replaced or removed the file may have no event of its own.
+    private async lookAgain(pathSrc: string, access: DenoStoragePathAccess | undefined, isCurrent: () => boolean) {
+        if (await this.isMissing(pathSrc)) await this.dispatchDeleted(pathSrc, isCurrent);
+        else await this.dispatch(pathSrc, access, isCurrent);
     }
     async dispatchDeleted(pathSrc: string, isCurrent = () => true) {
         const lP = this.toStoragePath(this.toLocalPath("."));
@@ -383,7 +507,10 @@ export class PeerStorage extends Peer {
                         const actualPath = access.absolute(existing);
                         this.knownFiles.delete(resolve(pathSrc));
                         this.knownFiles.add(actualPath);
-                        if (actualPath !== resolve(pathSrc)) await this.dispatch(actualPath, access, isCurrent);
+                        if (actualPath !== resolve(pathSrc)) {
+                            this.unsent.delete(pathSrc);
+                            await this.dispatch(actualPath, access, isCurrent);
+                        }
                         return;
                     }
                 } catch (error) {
@@ -392,11 +519,38 @@ export class PeerStorage extends Peer {
                     return;
                 }
             }
-            const repeating = await this.isRepeating(path, false, this.pathPolicy(access));
-            if (!repeating && isCurrent()) {
+            const policy = this.pathPolicy(access);
+            if (!await this.isRepeating(path, false, policy)) {
+                if (!isCurrent()) {
+                    await this.forgetRepeat(path, false, policy);
+                    return;
+                }
+                // Before the send: the file can come back, with its old time and size, during it.
+                this.setSetting(this.fileStatKey(path, access), "");
                 this.sendLog(`${path} delete detected`);
-                await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), false);
+                let dropped = false;
+                const isStillGone = async () => {
+                    if (await this.isStillGone(path, access)) return true;
+                    dropped = true;
+                    await this.forgetRepeat(path, false, policy);
+                    // Not awaited: the look waits for this send to end.
+                    void this.lookAgain(pathSrc, access, isCurrent);
+                    return false;
+                };
+                try {
+                    await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), false, isStillGone);
+                } catch (ex) {
+                    await this.forgetRepeat(path, false, policy);
+                    this.sendFailed(pathSrc, path, ex);
+                    return;
+                }
+                if (dropped) return;
+                // It can be half of a move, whose other half had no event. A mover puts the new
+                // name in place no later than it takes the old one away, so the file is there now.
+                // Not at a failed send: each retry would then start the next pass itself.
+                this.compareAllFolders?.();
             }
+            this.unsent.delete(pathSrc);
             this.knownFiles.delete(resolve(pathSrc));
         });
 
@@ -433,14 +587,49 @@ export class PeerStorage extends Peer {
         return ret;
     }
 
-    async writeFileStat(pathSrc: string, statSrc?: Deno.FileInfo, access = this.createPathAccess(), isCurrent = () => true) {
+    // Whether the file still has the stat it was read with. In NFC mode this waits for a
+    // received write or deletion of the same path which is under way.
+    private async holdsRead(pathSrc: string, mtime: number, size: number, access?: DenoStoragePathAccess): Promise<boolean> {
+        return await this.storageOperation(pathSrc, access, async () => {
+            try {
+                const stat = await Deno.stat(await this.resolveStoragePath(pathSrc, access));
+                return stat.isFile && (stat.mtime?.getTime() ?? 0) === mtime && stat.size === size;
+            } catch (ex) {
+                // A failed look cannot vouch for the text either: it is read again.
+                if (!(ex instanceof Deno.errors.NotFound)) Logger(ex, LOG_LEVEL_VERBOSE);
+                return false;
+            }
+        });
+    }
+
+    // Whether there is no file at the path. Waits like holdsRead().
+    private async isStillGone(pathSrc: string, access?: DenoStoragePathAccess): Promise<boolean> {
+        return await this.storageOperation(pathSrc, access, async () => {
+            try {
+                await Deno.stat(await this.resolveStoragePath(pathSrc, access));
+                return false;
+            } catch (ex) {
+                if (ex instanceof Deno.errors.NotFound) return true;
+                // A failed look does not establish that the file is gone: it is looked at again.
+                Logger(ex, LOG_LEVEL_VERBOSE);
+                return false;
+            }
+        });
+    }
+
+    async writeFileStat(
+        pathSrc: string,
+        statSrc?: Pick<Deno.FileInfo, "isFile" | "mtime" | "size">,
+        access = this.createPathAccess(),
+        isCurrent = () => true,
+    ) {
         const key = this.fileStatKey(pathSrc, access);
         const path = await this.resolveStoragePath(pathSrc, access);
         const stat = statSrc ?? await Deno.stat(path);
         if (!stat.isFile || !isCurrent()) {
             return false;
         }
-        if (!this.config.useChokidar) this.knownFiles.add(path);
+        this.knownFiles.add(path);
         const fileStat = `${stat.mtime?.getTime() ?? 0}-${stat.size}`;
         this.setSetting(key, fileStat);
     }
@@ -513,8 +702,7 @@ export class PeerStorage extends Peer {
                 } else if (!existence || (existence.isDirectory && event.kind === "remove")) {
                     // Emulate only file deletions: the parent path is a watcher hint, not
                     // a document to delete. A recreated parent can still have missing children.
-                    const prefix = path.endsWith(SEPARATOR) ? path : `${path}${SEPARATOR}`;
-                    const candidates = [...this.knownFiles].filter((file) => file === path || file.startsWith(prefix));
+                    const candidates = [...this.knownFiles.filesAt(path)];
                     await Promise.all(candidates.map((file) => this.dispatchDeleted(file, isCurrent)));
                 }
             });
@@ -613,11 +801,15 @@ export class PeerStorage extends Peer {
         if (this.watcher) {
             const watcher = this.watcher;
             this.watcher = undefined;
+            clearTimeout(this.folderComparison);
             await this.closeChokidarWatcher(watcher);
         }
         const lP = this.toStoragePath(this.toLocalPath("."));
         this.normalLog(`Scan offline changes: ${this.config.scanOfflineChanges ? "Enabled, now starting..." : "Disabled"}`);
         const access = this.createPathAccess();
+        // Filled again by the inventory below: a file which went while nothing watched is not reported.
+        this.knownFiles.clear();
+        const startedAt = Date.now();
         const watcher = chokidar.watch(lP,
             {
                 ignoreInitial: access ? true : !this.config.scanOfflineChanges,
@@ -639,21 +831,26 @@ export class PeerStorage extends Peer {
             Logger(ex, LOG_LEVEL_NOTICE);
             void this.closeChokidarWatcher(watcher);
         });
-        const changed = async (path: string) => {
+        const inspect = async (path: string) => {
             if (!isCurrent()) return;
             const ePath = this.toRelativePath(path);
             if (this.isIgnored(ePath)) return;
+            const isNews = await this.isChanged(ePath, access);
+            if (!isCurrent()) return;
+            if (isNews) await this.dispatch(path, access, isCurrent);
+            // Sent or received before, so its removal will have to be sent.
+            else this.knownFiles.add(path);
+        };
+        const changed = async (path: string) => {
             try {
-                if (await this.isChanged(ePath, access) && isCurrent()) await this.dispatch(path, access, isCurrent);
+                await inspect(path);
             } catch (error) {
                 if (!access) throw error;
-                this.normalLog(`File inspection failed: ${ePath}`, LOG_LEVEL_NOTICE);
+                this.normalLog(`File inspection failed: ${this.toRelativePath(path)}`, LOG_LEVEL_NOTICE);
                 Logger(error, LOG_LEVEL_VERBOSE);
             }
         };
-        watcher.on("change", changed);
-        watcher.on("add", changed);
-        watcher.on("unlink", async (path) => {
+        const removed = async (path: string) => {
             if (!isCurrent()) return;
             const ePath = this.toPosixPath(relative(this.toLocalPath("."), path));
             if (this.isIgnored(ePath)) {
@@ -675,23 +872,192 @@ export class PeerStorage extends Peer {
             }
             this.debugLog(`Unlink detected: ${ePath}`);
             if (isCurrent()) await this.dispatchDeleted(path, isCurrent)
-        })
-        if (access) {
+        };
+        watcher.on("change", changed);
+        watcher.on("add", changed);
+        watcher.on("unlink", removed);
+
+        // Chokidar can be handed an event and report nothing. It forgets one which came while
+        // it listed the folder for over a second, and it drops a new file without a word when
+        // the file goes before its write wait has ended, even if this peer wrote that file.
+        // A change it reports only by the file's own watch, which can miss a replacement; its
+        // listing of the folder looks at the names alone.
+        // So every event is followed by a comparison of its folder with what this peer knows:
+        // the names, and the time and size of each file as last sent or received.
+        const internals = watcher as unknown as ChokidarInternals;
+        const marked = new Set<string>();
+        // No comparison before the inventory below: every file would look new.
+        let comparing = true;
+        const compare = async (folder: string, watched: Record<string, string[]>) => {
+            const entries = new Map<string, Deno.DirEntry>();
             try {
-                for await (const path of this.listFiles(lP, "", access)) {
-                    if (this.watcher !== watcher) return;
-                    if (this.config.scanOfflineChanges) {
-                        const relativePath = this.toRelativePath(path);
-                        if (await this.isChangedExact(relativePath, path, access)) await this.dispatch(path, access, isCurrent);
+                for await (const entry of Deno.readDir(folder)) entries.set(entry.name, entry);
+            } catch (ex) {
+                // A file, which Chokidar watches too, or a folder which has gone: its parent's
+                // comparison covers it. Any other failure says nothing about the files in it.
+                const noFolder = await Deno.stat(folder).then(
+                    (stat) => !stat.isDirectory,
+                    (error) => error instanceof Deno.errors.NotFound,
+                );
+                if (noFolder) return;
+                throw ex;
+            }
+            // A file which could not be looked at does not keep the others waiting.
+            let failure: unknown;
+            const absent = [...this.knownFiles.under(folder)].filter((path) => !entries.has(basename(path)));
+            for (const file of absent.flatMap((path) => [...this.knownFiles.filesAt(path)])) {
+                try {
+                    await Deno.stat(file);
+                    continue;
+                } catch (ex) {
+                    if (!(ex instanceof Deno.errors.NotFound)) {
+                        failure = ex;
+                        continue;
                     }
                 }
-                if (this.watcher === watcher) this.readyChokidarWatcher = watcher;
-            } catch (error) {
-                if (this.watcher === watcher) this.watcher = undefined;
-                if (this.readyChokidarWatcher === watcher) this.readyChokidarWatcher = undefined;
-                await this.closeChokidarWatcher(watcher);
-                throw error;
+                if (this.watcher !== watcher) return;
+                internals._remove(dirname(file), basename(file));
+                void removed(file);
             }
+            // The names under the folder, not an entry of the path's own: `_remove` leaves one
+            // behind for a file whose `add` was pending.
+            const watchedNames = new Set(watched[folder]);
+            for (const entry of entries.values()) {
+                const path = join(folder, entry.name);
+                if (entry.isDirectory) {
+                    // The events inside a folder which Chokidar has missed as a whole do not arrive.
+                    if (!watchedNames.has(entry.name) && !internals._isIgnored(path)) marked.add(path);
+                    continue;
+                }
+                if (!entry.isFile || internals._isIgnored(path)) continue;
+                const known = this.knownFiles.has(path);
+                // Without the offline scan, a change from before the start must not be sent, and it
+                // looks the same as one whose event was lost. An unsent file has its own retry.
+                if (known && (!this.config.scanOfflineChanges || this.unsent.has(path))) continue;
+                try {
+                    // Not the ctime: Deno does not give it to the millisecond. A time in the
+                    // future is no sign of a write either, and must not hold the file back.
+                    const stat = await Deno.stat(path);
+                    if (this.watcher !== watcher) return;
+                    const mtime = stat.mtime?.getTime() ?? 0;
+                    // Looked up here and not by inspect(), which resolves the path again for each file.
+                    const key = this.fileStatKey(this.toRelativePath(path), access);
+                    if (known && this.getSetting(key) === `${mtime}-${stat.size}`) continue;
+                    if (Math.abs(Date.now() - mtime) < WRITE_SETTLED_MS) marked.add(folder);
+                    else await inspect(path);
+                } catch (ex) {
+                    if (!(ex instanceof Deno.errors.NotFound)) failure = ex;
+                }
+            }
+            if (failure) throw failure;
+        };
+        // Folders whose comparison failed. With no event to go with, they and the unsent files
+        // wait longer each time.
+        const failed = new Set<string>();
+        let retryDelay = FOLDER_COMPARISON_DELAY_MS;
+        let retrying = false;
+        const compareAll = async () => {
+            comparing = true;
+            retrying = false;
+            const folders = new Set([...marked, ...failed]);
+            marked.clear();
+            failed.clear();
+            // Once a pass: Chokidar builds and sorts the whole list at every call.
+            let watched: Record<string, string[]> | undefined;
+            try {
+                // Not awaited: a slow database does not hold up the comparisons.
+                for (const path of this.unsent) void this.lookAgain(path, access, isCurrent);
+                for (const folder of folders) {
+                    if (this.watcher !== watcher) return;
+                    try {
+                        watched ??= watcher.getWatched();
+                        await compare(folder, watched);
+                    } catch (ex) {
+                        failed.add(folder);
+                        Logger(ex, LOG_LEVEL_VERBOSE);
+                    }
+                }
+            } finally {
+                if (failed.size === 0 && this.unsent.size === 0) retryDelay = FOLDER_COMPARISON_DELAY_MS;
+                comparing = false;
+                compareMarked();
+            }
+        };
+        const compareMarked = () => {
+            if (comparing || this.watcher !== watcher) return;
+            if (marked.size > 0) {
+                comparing = true;
+                // An event does not wait for a retry; the retry goes with it.
+                clearTimeout(this.folderComparison);
+                this.folderComparison = setTimeout(compareAll, FOLDER_COMPARISON_DELAY_MS);
+            } else if (!retrying && (failed.size > 0 || this.unsent.size > 0)) {
+                retrying = true;
+                this.folderComparison = setTimeout(compareAll, retryDelay);
+                retryDelay = Math.min(retryDelay * 2, LONGEST_RETRY_DELAY_MS);
+            }
+        };
+        this.retryUnsent = compareMarked;
+        this.compareAllFolders = () => {
+            if (this.watcher !== watcher) return;
+            for (const folder of Object.keys(watcher.getWatched())) {
+                // Chokidar has an entry for the folder above the one it watches, too.
+                if (!this.isOutsideBaseDir(this.toRelativePath(folder))) marked.add(folder);
+            }
+            compareMarked();
+        };
+        // Files which came, went or were replaced while the inventory below runs.
+        let duringInventory: Set<string> | undefined = new Set();
+        watcher.on("raw", (event: string, name: string | undefined, details?: { watchedPath?: string }) => {
+            if (this.watcher !== watcher || !details?.watchedPath) return;
+            const path = resolve(details.watchedPath);
+            if (event === "rename" && name) duringInventory?.add(join(path, name));
+            // Chokidar watches each file as well as its folder.
+            marked.add(this.knownFiles.has(path) ? dirname(path) : path);
+            compareMarked();
+        });
+
+        try {
+            for await (const path of this.listFiles(lP, "", access)) {
+                // What came or changed since the start was not there before. Its event may be
+                // lost, so it stays unknown and the comparison sends it. The ctime can be cut to
+                // whole seconds, which hides what came in the second of the start: see below.
+                const arrived = await Deno.stat(path).then(
+                    ({ ctime }) => (ctime?.getTime() ?? 0) > startedAt,
+                    () => false,
+                );
+                if (this.watcher !== watcher) return;
+                if (arrived) {
+                    marked.add(dirname(path));
+                    continue;
+                }
+                this.knownFiles.add(path);
+                if (access && this.config.scanOfflineChanges) {
+                    const relativePath = this.toRelativePath(path);
+                    if (await this.isChangedExact(relativePath, path, access)) await this.dispatch(path, access, isCurrent);
+                }
+            }
+            // The same for what an event has named. A file which has gone stays known, so that
+            // the comparison sends its removal.
+            for (const path of duringInventory) {
+                if (!this.knownFiles.has(path) || await this.isMissing(path)) continue;
+                if (this.watcher !== watcher) return;
+                this.knownFiles.delete(path);
+            }
+            duringInventory = undefined;
+            if (this.watcher !== watcher) return;
+            this.readyChokidarWatcher = watcher;
+            comparing = false;
+            compareMarked();
+        } catch (error) {
+            if (!access) {
+                // Legacy mode never needed this inventory: watch on, without comparisons.
+                Logger(error, LOG_LEVEL_NOTICE);
+                return;
+            }
+            if (this.watcher === watcher) this.watcher = undefined;
+            if (this.readyChokidarWatcher === watcher) this.readyChokidarWatcher = undefined;
+            await this.closeChokidarWatcher(watcher);
+            throw error;
         }
     }
     async stop() {
@@ -701,6 +1067,7 @@ export class PeerStorage extends Peer {
         this.watcherDeno = undefined;
         this.readyDenoWatcher = undefined;
         this.readyChokidarWatcher = undefined;
+        clearTimeout(this.folderComparison);
         if (watcherDeno) {
             try {
                 watcherDeno.close();

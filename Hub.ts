@@ -63,14 +63,14 @@ export class Hub {
         })();
     }
 
-    async dispatch(source: Peer, path: string, data: FileData | false) {
+    async dispatch(source: Peer, path: string, data: FileData | false, isStillGone?: () => Promise<boolean>) {
         validatePeerPathIdentity(this.conf);
         for (const peer of this.peers) {
             if (peer !== source && (source.config.group ?? "") === (peer.config.group ?? "")) {
                 let ret = false;
                 try {
                     if (data === false) {
-                        ret = await peer.delete(path);
+                        ret = await peer.delete(path, isStillGone);
                     } else {
                         ret = await peer.put(path, data);
                     }
