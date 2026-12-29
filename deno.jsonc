@@ -11,7 +11,8 @@
         "test:e2e:diagnostic": "BRIDGE_WATCHER_TEST_SUITE=diagnostic deno test -A test/integration/PeerStorage.e2e.ts test/integration/PeerStorage.nfc.e2e.ts",
         "test:watcher:diagnostic": "BRIDGE_WATCHER_TEST_SUITE=diagnostic deno test -A test/integration/PeerStorage.watcher.ts",
         "probe:watcher-rename": "deno run -A test/integration/WatcherRename.probe.mjs",
-        "probe:held-move": "deno run -A test/integration/HeldMove.probe.ts"
+        "probe:held-move": "deno run -A test/integration/HeldMove.probe.ts",
+        "probe:lost-notice": "deno run -A test/integration/LostNotice.probe.ts"
     },
     "imports": {
         "@vrtmrz/livesync-commonlib": "npm:@vrtmrz/livesync-commonlib@0.3.1",

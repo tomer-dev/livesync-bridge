@@ -1,0 +1,39 @@
+name: Lost notice probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - lost-notice-probe
+
+permissions:
+  contents: read
+
+jobs:
+  lost-notice-probe:
+    name: Lost notice (${{ matrix.mode }}, run ${{ matrix.run }})
+    runs-on: ubuntu-latest
+    # About 6 minutes, and just over 60 if every wait for the notices runs to its limit.
+    timeout-minutes: 75
+    # The mode with a watch for every file is there to show the losses.
+    continue-on-error: ${{ matrix.mode == 'files' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [files, tree]
+        run: [1, 2, 3]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.7
+
+      - name: Install the locked dependencies
+        run: deno install --frozen
+
+      - name: Replace files under the watcher
+        run: deno task probe:lost-notice ${{ matrix.mode }}
