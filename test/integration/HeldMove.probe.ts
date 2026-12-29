@@ -2,7 +2,9 @@
 // moves of which a half is not sent within five seconds. After a miss it listens for
 // 30 seconds more and says whether the half came late or was lost.
 // Then it replaces known files in bursts, by a temporary file and a rename, and counts the
-// files of which the new text is not sent within five seconds after the burst.
+// files of which the new text is not sent within five seconds after the burst. Each of them has
+// a folder of its own, so no event of another file leads to its folder.
+// At the end it counts the other files which were written while it watched and never sent.
 //
 //   deno run -A test/integration/HeldMove.probe.ts [free|busy] [library] [rounds]
 //
@@ -124,11 +126,11 @@ async function replaceAndWait(kind: string, burst: number) {
   const text = `burst ${burst}`;
   const missing = new Set<string>();
   for (let index = 0; index < 6 + burst % 4; index++) {
-    const name = `file-${(burst * 9 + index) % KNOWN_FILES}.md`;
-    const temporary = join(known, `.${crypto.randomUUID()}.tmp`);
+    const name = `file-${(burst * 9 + index) % KNOWN_FILES}`;
+    const temporary = join(known, name, `.${crypto.randomUUID()}.tmp`);
     await Deno.writeTextFile(temporary, text);
-    await Deno.rename(temporary, join(known, name));
-    missing.add(`known/${name}`);
+    await Deno.rename(temporary, join(known, name, "note.md"));
+    missing.add(`known/${name}/note.md`);
     await sleep(80);
   }
   occupyIfBusy();
@@ -209,9 +211,9 @@ try {
   for (let round = 0; round < rounds; round++) {
     await Deno.writeTextFile(join(inbox, `note-${round}.md`), `note ${round}`);
   }
-  await Deno.mkdir(known);
   for (let file = 0; file < KNOWN_FILES; file++) {
-    await Deno.writeTextFile(join(known, `file-${file}.md`), `known ${file}`);
+    await Deno.mkdir(join(known, `file-${file}`), { recursive: true });
+    await Deno.writeTextFile(join(known, `file-${file}`, "note.md"), `known ${file}`);
   }
   const starting = peer.start();
   observe();
@@ -220,14 +222,14 @@ try {
     new Promise<void>((resolve) => peer.watcher!.on("ready", () => resolve())),
   ]);
 
+  const created: string[] = [];
   for (let round = 0; round < rounds; round++) {
     nextRound();
-    await Promise.all(Array.from({ length: filesPerRound }, (_, index) =>
-      create(
-        index < 4
-          ? join(baseDir, "library", `new-${round}-${index}`, "file.md")
-          : join(baseDir, "library", `file-${round}-${index}.md`),
-      )));
+    await Promise.all(Array.from({ length: filesPerRound }, (_, index) => {
+      const path = index < 4 ? `library/new-${round}-${index}/file.md` : `library/file-${round}-${index}.md`;
+      created.push(path);
+      return create(join(baseDir, path));
+    }));
     record("created", await moveAndWait("created", round, `note-${round}.md`, 0));
   }
   const kernel = await kernelWatches();
@@ -264,6 +266,8 @@ try {
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   const doubles = [...counts.values()].filter((times) => times > 1).length;
+  const sentPaths = new Set(sent.map(({ path }) => path));
+  const newFilesNeverSent = created.filter((path) => !sentPaths.has(path)).length;
   const missed = Object.values(results).reduce((total, result) => total + result.missed, 0);
   console.log(JSON.stringify({
     type: "summary",
@@ -275,11 +279,13 @@ try {
     kernelQueueLimit: kernel.queue,
     results,
     replacedFilesMissed,
+    newFiles: created.length,
+    newFilesNeverSent,
     doubles,
     longestListingMs: Math.round(longestOfAll),
     rawEventsWhileIdle: raws.length,
   }));
-  Deno.exitCode = missed > 0 || doubles > 0 ? 1 : 0;
+  Deno.exitCode = missed > 0 || newFilesNeverSent > 0 || doubles > 0 ? 1 : 0;
 } finally {
   await peer.stop();
   await Deno.remove(baseDir, { recursive: true });
