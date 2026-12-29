@@ -1845,7 +1845,7 @@ for (const levels of [["done"], ["done", "2026", "12"]]) {
     });
 }
 
-Deno.test("PeerStorage comparison looks at all folders once for several removals", async () => {
+Deno.test("PeerStorage comparison looks at all folders once more for several removals", async () => {
     await withComparisonFixture(async ({ peer, baseDir, raw, sent }) => {
         const names = ["x.md", "y.md", "z.md"];
         for (const name of names) {
@@ -1857,12 +1857,15 @@ Deno.test("PeerStorage comparison looks at all folders once for several removals
         await sleep(REMOVAL_AND_ALL_FOLDERS_MS);
         // pin: green today
         assertEquals(sent(), names.map((name) => `inbox/${name} deleted`).join(","), "Every removal should be sent");
-        // red on assert: the listings of the other folder ; today gives 0
-        assertEquals(listed.filter((path) => path === join(baseDir, "inbox", "done")).length, 1, "One pass should serve all removals");
+        // Changed because the rule changed: old 1, when an event led to its own folder only ;
+        // kept because several removals still lead to one pass, which now follows that of the event.
+        // red on assert: the listings of the other folder ; today gives 1
+        assertEquals(listed.filter((path) => path === join(baseDir, "inbox", "done")).length, 2,
+            "One pass should serve the event, and one more all removals");
     });
 });
 
-Deno.test("PeerStorage comparison does not look at all folders for a received removal", async () => {
+Deno.test("PeerStorage comparison does not look at all folders once more for a received removal", async () => {
     await withComparisonFixture(async ({ peer, baseDir, watcher, raw, sent }) => {
         const path = join(baseDir, "inbox", "received.md");
         assertEquals(await peer.put("inbox/received.md", textFileData("received")), true, "The file should be written");
@@ -1872,8 +1875,11 @@ Deno.test("PeerStorage comparison does not look at all folders for a received re
         raw("inbox");
         await sleep(REMOVAL_AND_ALL_FOLDERS_MS);
         assert(listed.includes(join(baseDir, "inbox")), "The folder of the event should be compared");
-        // pin: green today
-        assertEquals(listed.includes(join(baseDir, "inbox", "done")), false, "The other folders should be left alone");
+        // Changed because the rule changed: old no listing, when an event led to its own folder only ;
+        // kept because a received removal still adds no pass to that of its event.
+        // red on assert: the listings of the other folder ; today gives 0
+        assertEquals(listed.filter((path) => path === join(baseDir, "inbox", "done")).length, 1,
+            "Only the event should lead to a pass");
         assertEquals(sent(), "", "A received removal should not be sent back");
     });
 });
@@ -2367,7 +2373,63 @@ for (const version of [0, 1] as const) {
             assertEquals(sent(), "", "A received file should not be sent back");
         }, version, true);
     });
+
+    Deno.test(`PeerStorage comparison sends a replaced file from a folder without an event, path version ${version}`, async () => {
+        await withComparisonFixture(async ({ peer, baseDir, raw, dispatched }) => {
+            await receiveInInbox(peer, ["a.md", "done/a.md"]);
+            await replaceByRename(join(baseDir, "inbox", "done", "a.md"), "replaced");
+            raw("inbox");
+            await sleep(TWO_COMPARISONS_MS);
+            // red on assert: the contents sent ; today gives "[]"
+            assertEquals(JSON.stringify(outgoingContents(dispatched)),
+                JSON.stringify([{ path: "inbox/done/a.md", content: "replaced" }]),
+                "The replacement should be sent once after an event of another folder");
+        }, version, true);
+    });
+
+    Deno.test(`PeerStorage comparison does not send back a write to a folder without an event, path version ${version}`, async () => {
+        await withComparisonFixture(async ({ peer, baseDir, raw, sent }) => {
+            await receiveInInbox(peer, ["a.md", "done/a.md"]);
+            // As above: the comparison runs while the write is on disk and not on record.
+            const record = peer.writeFileStat.bind(peer);
+            peer.writeFileStat = async (...args) => {
+                await sleep(ONE_COMPARISON_MS);
+                return await record(...args);
+            };
+            await Deno.writeTextFile(join(baseDir, "inbox", "done", "control.md"), "control");
+            const writing = peer.put("inbox/done/a.md", textFileData("received again"));
+            raw("inbox");
+            assertEquals(await writing, true, "The file should be written");
+            raw("inbox");
+            await sleep(ONE_COMPARISON_MS);
+            // red on assert: sent() ; today gives "". The control file shows that the folder was
+            // compared; that a.md is not among those sent is a pin.
+            assertEquals(sent(), "inbox/done/control.md sent", "A received file should not be sent back");
+        }, version, true);
+    });
 }
+
+Deno.test("PeerStorage comparison looks at all folders again while files are being written", async () => {
+    await withComparisonFixture(async ({ baseDir, raw, sent }) => {
+        const inbox = join(baseDir, "inbox");
+        const done = join(inbox, "done");
+        const originalReadDir = Deno.readDir;
+        let written = false;
+        Deno.readDir = ((path: string | URL) => {
+            // The inbox, whose event it was, has been compared before. No event tells of these two.
+            if (path === done && !written) {
+                written = true;
+                Deno.writeTextFileSync(join(inbox, "late.md"), "late");
+                Deno.writeTextFileSync(join(done, "fresh.md"), "fresh");
+            }
+            return originalReadDir(path);
+        }) as typeof Deno.readDir;
+        raw("inbox");
+        await sleep(TWO_COMPARISONS_MS);
+        // red on assert: sent() ; today gives ""
+        assertEquals(sent(), "inbox/done/fresh.md sent,inbox/late.md sent", "Both files should be sent");
+    });
+});
 
 Deno.test("PeerStorage comparison sends each of several replaced files once, whoever reports it", async () => {
     await withComparisonFixture(async ({ peer, baseDir, watcher, raw, sent }) => {
@@ -2440,6 +2502,22 @@ Deno.test("PeerStorage comparison without the offline scan sends nothing which c
         await sleep(ONE_COMPARISON_MS);
         // pin: green today. The control file shows that the comparison ran.
         assertEquals(sent(), "inbox/control.md sent", "Only the new file should be sent");
+    });
+});
+
+Deno.test("PeerStorage comparison without the offline scan leaves a changed file in a folder without an event", async () => {
+    await withComparisonFixture(async ({ peer, baseDir, watchers, sent }) => {
+        const done = join(baseDir, "inbox", "done");
+        await receiveInInbox(peer, ["done/b.md"]);
+        await peer.stop();
+        await replaceByRename(join(done, "b.md"), "changed while off");
+        await peer.start();
+        await Deno.writeTextFile(join(done, "control.md"), "control");
+        watchers[1].emit("raw", "rename", "a.md", { watchedPath: join(baseDir, "inbox") });
+        await sleep(ONE_COMPARISON_MS);
+        // red on assert: sent() ; today gives "". The control file shows that the folder was
+        // compared; that b.md is not among those sent is a pin.
+        assertEquals(sent(), "inbox/done/control.md sent", "Only the new file should be sent");
     });
 });
 

@@ -101,7 +101,7 @@ export class PeerStorage extends Peer {
     // Self-hosted LiveSync ignores folder events. Deno.watchFs may report only the
     // removed parent, so retain file paths to emulate the missing child events.
     // The children cannot be enumerated from disk after their folder has gone.
-    // With Chokidar, each folder with an event is compared with these paths.
+    // With Chokidar, the folders are compared with these paths after an event.
     private knownFiles = new KnownFiles();
     private folderComparison?: ReturnType<typeof setTimeout>;
     // Set while Chokidar watches.
@@ -882,10 +882,15 @@ export class PeerStorage extends Peer {
         // the file goes before its write wait has ended, even if this peer wrote that file.
         // A change it reports only by the file's own watch, which can miss a replacement; its
         // listing of the folder looks at the names alone.
-        // So every event is followed by a comparison of its folder with what this peer knows:
-        // the names, and the time and size of each file as last sent or received.
+        // And an event can be lost before it reaches Chokidar, with no sign of it.
+        // So an event which got through means that others may not have: it is followed by one
+        // comparison of all folders with what this peer knows, which is the names, and the time
+        // and size of each file as last sent or received.
         const internals = watcher as unknown as ChokidarInternals;
         const marked = new Set<string>();
+        // Whether the next pass takes all folders and not only the marked ones. Set along with a
+        // mark, which starts the pass.
+        let everywhere = false;
         // No comparison before the inventory below: every file would look new.
         let comparing = true;
         const compare = async (folder: string, watched: Record<string, string[]>) => {
@@ -943,8 +948,11 @@ export class PeerStorage extends Peer {
                     // Looked up here and not by inspect(), which resolves the path again for each file.
                     const key = this.fileStatKey(this.toRelativePath(path), access);
                     if (known && this.getSetting(key) === `${mtime}-${stat.size}`) continue;
-                    if (Math.abs(Date.now() - mtime) < WRITE_SETTLED_MS) marked.add(folder);
-                    else await inspect(path);
+                    if (Math.abs(Date.now() - mtime) < WRITE_SETTLED_MS) {
+                        // Files are being written during this pass, maybe also where it has been.
+                        marked.add(folder);
+                        everywhere = true;
+                    } else await inspect(path);
                 } catch (ex) {
                     if (!(ex instanceof Deno.errors.NotFound)) failure = ex;
                 }
@@ -970,7 +978,17 @@ export class PeerStorage extends Peer {
                 for (const folder of folders) {
                     if (this.watcher !== watcher) return;
                     try {
-                        watched ??= watcher.getWatched();
+                        if (!watched) {
+                            watched = watcher.getWatched();
+                            if (everywhere) {
+                                // This loop goes on to what is added here. Chokidar has an entry for
+                                // the folder above the one it watches, too.
+                                for (const path of Object.keys(watched)) {
+                                    if (relative(lP, path).split(SEPARATOR)[0] !== "..") folders.add(path);
+                                }
+                                everywhere = false;
+                            }
+                        }
                         await compare(folder, watched);
                     } catch (ex) {
                         failed.add(folder);
@@ -999,10 +1017,8 @@ export class PeerStorage extends Peer {
         this.retryUnsent = compareMarked;
         this.compareAllFolders = () => {
             if (this.watcher !== watcher) return;
-            for (const folder of Object.keys(watcher.getWatched())) {
-                // Chokidar has an entry for the folder above the one it watches, too.
-                if (!this.isOutsideBaseDir(this.toRelativePath(folder))) marked.add(folder);
-            }
+            marked.add(lP);
+            everywhere = true;
             compareMarked();
         };
         // Files which came, went or were replaced while the inventory below runs.
@@ -1013,6 +1029,7 @@ export class PeerStorage extends Peer {
             if (event === "rename" && name) duringInventory?.add(join(path, name));
             // Chokidar watches each file as well as its folder.
             marked.add(this.knownFiles.has(path) ? dirname(path) : path);
+            everywhere = true;
             compareMarked();
         });
 
