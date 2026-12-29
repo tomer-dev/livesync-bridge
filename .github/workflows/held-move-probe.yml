@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - tmr-2177-folder-check
+      - compare-all-folders
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
     name: Held move (${{ matrix.code }}, ${{ matrix.mode }}, library of ${{ matrix.library }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # The code before the comparison is there to show the misses.
+    # The code before the comparison of all folders is there to show the misses.
     continue-on-error: ${{ matrix.code == 'before' }}
     strategy:
       fail-fast: false
@@ -29,9 +29,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Take the peer from before the comparison
+      - name: Take the peer from before the comparison of all folders
         if: matrix.code == 'before'
-        run: git checkout 1ceab7fd2ba7dd9021b351e9744503188fbed653 -- Peer.ts PeerStorage.ts
+        run: git checkout fab4d17a35255c88a4b8700168ce61450ab96e73 -- PeerStorage.ts
 
       - name: Setup Deno
         uses: denoland/setup-deno@v2
